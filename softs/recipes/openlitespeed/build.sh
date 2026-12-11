@@ -12,6 +12,10 @@ sed -i -e 's#http://www\.litespeedtech\.com/#https://www.litespeedtech.com/#g' \
 # the installer looks up this server's public IP from cyberpanel.sh for the WebAdmin
 # certificate but never uses it (that line is commented out upstream); without a time
 # limit the lookup can hang for hours, so it is removed
-grep -qE '^[[:space:]]*testMyIP[[:space:]]*$' "$DEST$PREFIX/dist/_in.sh" || { echo "[build] installer layout changed (testMyIP)"; exit 3; }
-sed -i -E 's/^([[:space:]]*)testMyIP[[:space:]]*$/\1MYIP=127.0.0.1   # VortexPanel: lookup removed (unused)/' "$DEST$PREFIX/dist/_in.sh"
+# (from 1.9.6 the installer has the call commented out itself: "#testMyIP")
+if grep -qE '^[[:space:]]*testMyIP[[:space:]]*$' "$DEST$PREFIX/dist/_in.sh"; then
+  sed -i -E 's/^([[:space:]]*)testMyIP[[:space:]]*$/\1MYIP=127.0.0.1   # VortexPanel: lookup removed (unused)/' "$DEST$PREFIX/dist/_in.sh"
+elif ! grep -qE '^[[:space:]]*#[[:space:]]*testMyIP[[:space:]]*$' "$DEST$PREFIX/dist/_in.sh"; then
+  echo "[build] installer layout changed (testMyIP)"; exit 3
+fi
 rm -rf "$DEST$PREFIX/dist/docs"

@@ -14,6 +14,21 @@ except ImportError:
 _NAME_RE   = re.compile(r'^[A-Za-z0-9_.-]{1,64}$')
 _LOC_RE    = re.compile(r'^/[^\s{};#\'"\\]*$')
 _URL_RE    = re.compile(r'^https?://[^\s{};#\'"\\]+$')
+# a plain "location / { ... }" block (no nested blocks) that is not a VortexPanel proxy
+_ROOT_LOC_RE = re.compile(r'\n([ \t]*location[ \t]+/[ \t]*\{[^{}]*\})')
+
+
+def _switch_off_root(content, name):
+    def one(m):
+        prev = content[:m.start()].rsplit('\n', 1)[-1]
+        if '#VP_PROXY:' in prev:          # another proxy's block: leave it
+            return m.group(0)
+        indent = re.match(r'[ \t]*', m.group(1)).group(0)
+        return ('\n' + '\n'.join(f'#VP_ROOT_OFF:{name} ' + l for l in m.group(1).split('\n')) +
+                # Let's Encrypt still finds its check file in the website folder (the site's
+                # root), so certificates are issued and renewed without stopping nginx
+                f'\n#VP_ROOT_ACME:{name}\n{indent}location ^~ /.well-known/acme-challenge/ {{ try_files $uri =404; }}')
+    return _ROOT_LOC_RE.sub(one, content)
 _HOSTHDR_RE = re.compile(r'^(\$host|\$http_host|\$proxy_host|[A-Za-z0-9.-]+(:\d{1,5})?)$')
 
 
@@ -69,6 +84,12 @@ def add_proxy(domain):
     def fn(content):
         if f'#VP_PROXY:{name}\n' in content:
             return (None, f'A proxy named {name} already exists')
+        if path == '/':
+            # the site's own "location / { ... }" (every site the panel creates has one): a
+            # second "location /" is rejected by nginx ("duplicate location"), so a proxy for
+            # the whole site could never be added. Switch it off, marked with this proxy's
+            # name; deleting the proxy puts it back as it was.
+            content = _switch_off_root(content, name)
         # every server block (HTTP and HTTPS), validated with nginx -t
         return nginx_insert_in_servers(content, proxy_block, at='end')
     ok, err, code = nginx_edit_site(domain, fn)
@@ -81,8 +102,12 @@ def add_proxy(domain):
 @websites_bp.route('/api/websites/<domain>/proxy/<name>', methods=['DELETE'])
 def del_proxy(domain, name):
     if not req(): return jsonify({'ok':False}), 401
-    ok, err, code = nginx_edit_site(domain, lambda c: re.sub(
-        r'\n[ \t]*#VP_PROXY:' + re.escape(name) + r'[ \t]*\n[ \t]*location[^{]+\{[^}]+\}[ \t]*(?=\n)', '', c))
+    def fn(c):
+        c = re.sub(r'\n[ \t]*#VP_PROXY:' + re.escape(name) + r'[ \t]*\n[ \t]*location[^{]+\{[^}]+\}[ \t]*(?=\n)', '', c)
+        # the site's own "location /" that a proxy for "/" switched off
+        c = re.sub(r'\n#VP_ROOT_ACME:' + re.escape(name) + r'\n[^\n]*', '', c)
+        return re.sub(r'^#VP_ROOT_OFF:' + re.escape(name) + r' (.*)$', lambda m: m.group(1), c, flags=re.M)
+    ok, err, code = nginx_edit_site(domain, fn)
     if not ok:
         return jsonify({'ok':False,'error':err}), code
     return jsonify({'ok':True})

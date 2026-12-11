@@ -124,9 +124,17 @@ def _ssl_status():
         exp = datetime.strptime(expiry_out.strip(), '%b %d %H:%M:%S %Y %Z')
         days_left = (exp - datetime.utcnow()).days
     except: pass
+    # Browsers trust the certificate only when it chains to a public CA they know (Let's
+    # Encrypt...). A self-signed one always shows "Not secure", however long it is valid.
+    _, _, vrc = sh3(f'openssl verify -untrusted {cert} {cert} 2>&1', t=15)
+    names = re.findall(r'(?:DNS|IP Address):([^,\s]+)',
+                       sh(f'openssl x509 -in {cert} -noout -ext subjectAltName 2>/dev/null') or '')
     return {
         'enabled':   cfg.get('ssl_enabled', False),
         'type':      cert_type,
+        'trusted':   vrc == 0,
+        'names':     names,
+        'panel_domain': cfg.get('panel_domain', ''),
         'expiry':    expiry_out.strip(),
         'days_left': days_left,
         'cert_path': cert,
@@ -227,6 +235,14 @@ def save_settings():
                                               f'otherwise you would lock yourself out.'}), 400
         d['panel_domain'] = dom
         cfg['panel_domain_enforced'] = bool(dom)
+    if 'panel_name' in d:
+        # shown in the sidebar, on the sign-in page and in the browser tab
+        pn = re.sub(r'\s+', ' ', str(d.get('panel_name') or '')).strip()
+        if not pn:
+            pn = 'VortexPanel'
+        if len(pn) > 40 or any(ord(ch) < 32 for ch in pn):
+            return jsonify({'ok':False,'error':'Panel name: up to 40 characters'}), 400
+        d['panel_name'] = pn
     if 'security_path' in d:
         sp = str(d.get('security_path') or '').strip().strip('/')
         if sp and not re.fullmatch(r'[A-Za-z0-9_-]{4,64}', sp):
@@ -236,7 +252,7 @@ def save_settings():
         d['security_path'] = sp
     cfg.update({k:v for k,v in d.items() if k in allowed})
     save_config(cfg)
-    return jsonify({'ok':True})
+    return jsonify({'ok':True, 'panel_name': cfg.get('panel_name') or 'VortexPanel'})
 
 
 @settings_bp.route('/api/settings/port', methods=['POST'])

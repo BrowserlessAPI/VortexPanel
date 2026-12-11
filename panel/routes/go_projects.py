@@ -1012,10 +1012,18 @@ def project_ssl(pid):
     if ws not in ('nginx', 'apache2', 'openlitespeed'):
         return jsonify({'ok': False, 'error': 'No active webserver detected'})
 
+    from panel import vortex_nginx as _vxn
+    vx = ws == 'nginx' and bool(_vxn.vx_bin())
+    pre = ''
+    if vx:
+        # never install certbot's nginx plugin next to the VortexPanel Nginx: it depends on
+        # the OS "nginx" package, which takes over /usr/sbin/nginx (panel/vortex_nginx.py)
+        pre = ''.join(f'[VortexPanel] {n}\n' for n in _vxn.repair())
+        _vxn.use_vx_path()
     plugin_ok = ws == 'openlitespeed' or \
         ('nginx' if ws == 'nginx' else 'apache') in sh('certbot plugins 2>/dev/null', timeout=60)[0]
-    if not shutil.which('certbot') or not plugin_ok:
-        sh(_pkg_install_certbot(ws), timeout=600)
+    if not shutil.which('certbot') or (not plugin_ok and not vx):
+        sh(_pkg_install_certbot('' if vx else ws), timeout=600)
     # EPEL ships certbot-renew.timer disabled: certificates expired after 90 days
     try:
         if _ou: _ou.certbot_enable_renewal()
@@ -1027,8 +1035,25 @@ def project_ssl(pid):
 
     # sh() returns (stdout, stderr, rc); it used to be called with an unknown
     # t= keyword (TypeError -> HTTP 500 on every issue attempt).
-    if ws == 'nginx':
-        out = sh(f'certbot --nginx {domain_args} --non-interactive --agree-tos -m {email} 2>&1', timeout=180)[0]
+    inject_failed = False
+    if ws == 'nginx' and vx and not plugin_ok:
+        # the project is a reverse proxy (no website folder): certbot checks port 80 itself
+        # while nginx is stopped for a few seconds, then the panel adds HTTPS to the site
+        out = pre + sh("certbot certonly --standalone --pre-hook 'systemctl stop nginx' --post-hook 'systemctl start nginx' "
+                       f'{domain_args} --non-interactive --agree-tos -m {email} 2>&1', timeout=180)[0]
+        if 'Congratulations' in out or 'Successfully' in out or 'Certificate not yet due' in out:
+            from panel.routes.websites_ssl import nginx_add_ssl
+            from panel.routes.websites_core import _nginx_apply
+            conf_path = f'/etc/nginx/conf.d/vortex-go-{pid}.conf'
+            content = open(conf_path).read() if os.path.exists(conf_path) else ''
+            new = nginx_add_ssl(content, primary, f'/etc/letsencrypt/live/{primary}/fullchain.pem',
+                                f'/etc/letsencrypt/live/{primary}/privkey.pem') if content else None
+            if content and new is not None and not _nginx_apply(conf_path, new)[0]:
+                out += '\n[VortexPanel] Certificate issued, but adding HTTPS to the nginx site failed (nginx -t).'
+                inject_failed = True
+    elif ws == 'nginx':
+        out = pre + sh(f'certbot --nginx {_vxn.ctl_args() if vx else ""} {domain_args} '
+                       f'--non-interactive --agree-tos -m {email} 2>&1', timeout=180)[0]
     elif ws == 'apache2':
         out = sh(f'certbot --apache {domain_args} --non-interactive --agree-tos -m {email} 2>&1', timeout=180)[0]
     else:  # openlitespeed — no certbot plugin; issue standalone cert then wire into vhost manually
@@ -1037,7 +1062,7 @@ def project_ssl(pid):
         if 'Congratulations' in out or 'Successfully' in out or 'Certificate not yet due' in out:
             _wire_ols_ssl(pid, primary)
 
-    ok = 'Congratulations' in out or 'Successfully' in out or 'Certificate not yet due' in out
+    ok = ('Congratulations' in out or 'Successfully' in out or 'Certificate not yet due' in out) and not inject_failed
     resp = {'ok': ok, 'output': out[-800:], 'webserver': ws}
     if not ok: resp['error'] = (out[-400:] or 'certbot failed')
     return jsonify(resp)

@@ -401,7 +401,13 @@ def nginx_server_blocks(content):
 
 
 def nginx_test():
-    out = sh('nginx -t 2>&1')
+    # sh() returns '' for a failing command, so every rejected change used to show
+    # "nginx rejected the change" with no reason: keep nginx's own message
+    try:
+        r = subprocess.run('nginx -t 2>&1', shell=True, capture_output=True, text=True, timeout=30)
+        out = (r.stdout or '').strip()
+    except Exception as e:
+        out = str(e)
     ok = ('test is successful' in out) or ('syntax is ok' in out and 'failed' not in out.lower())
     return ok, out
 

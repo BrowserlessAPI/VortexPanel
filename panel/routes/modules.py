@@ -355,6 +355,14 @@ if [ "$sub" = "remove" ] || [ "$sub" = "purge" ]; then
   fi
   args=("${new[@]}")
 fi
+# Config files a package ships but this server changed (php-fpm.conf, nginx.conf, ...):
+# keep the server's version and never ask. Without these, dpkg stopped at its
+# "Configuration file ... (Y/I/N/O/D/Z)" question with no one to answer it (the job has
+# no stdin) and failed half way, e.g. when installing an extension upgraded php8.5-fpm.
+case "$sub" in
+  install|upgrade|dist-upgrade|full-upgrade|reinstall|build-dep)
+    args=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "${args[@]}") ;;
+esac
 max=${VP_LOCK_WAIT:-600}; t0=$SECONDS; repaired=0
 # Once one apt-get in this job has given up on the lock, the rest of the job's
 # apt-get calls fail at once instead of each waiting the full time again.
@@ -485,8 +493,15 @@ def _job_env(job_id=''):
     env['DEBIAN_FRONTEND'] = 'noninteractive'
     env['APT_LISTCHANGES_FRONTEND'] = 'none'
     env['UCF_FORCE_CONFFOLD'] = '1'
+    # dpkg run directly (or by a package's own script): keep changed config files, never ask
+    env['DPKG_FORCE'] = 'confdef,confold'
     env['NEEDRESTART_MODE'] = 'a'   # Ubuntu 22.04+: never block on the needrestart prompt
     env.setdefault('PATH', '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin')
+    try:
+        from panel.vortex_nginx import use_vx_path
+        use_vx_path(env)        # `nginx -t` in install scripts tests with the VortexPanel Nginx
+    except Exception:
+        pass
     wrap = _ensure_pkg_wrappers()
     if wrap:
         env['PATH'] = wrap + ':' + env['PATH']
@@ -2365,9 +2380,9 @@ if echo "$OS_FAMILY" | grep -qiE "debian|ubuntu"; then
     if [ -S /run/php/php$v-fpm.sock ] || command -v php-fpm$v >/dev/null 2>&1; then PV=$v; break; fi
   done
   if [ -n "$PV" ]; then
-    PKGS="php$PV-fpm php$PV-mysql php$PV-curl php$PV-mbstring php$PV-intl php$PV-xml php$PV-zip php$PV-gd php$PV-imagick"
+    PKGS="php$PV-fpm php$PV-mysql php$PV-sqlite3 php$PV-curl php$PV-mbstring php$PV-intl php$PV-xml php$PV-zip php$PV-gd php$PV-imagick"
   else
-    PKGS="php-fpm php-mysql php-curl php-mbstring php-intl php-xml php-zip php-gd php-imagick"
+    PKGS="php-fpm php-mysql php-sqlite3 php-curl php-mbstring php-intl php-xml php-zip php-gd php-imagick"
   fi
   apt-get install -y wget $PKGS || exit 1
 else
@@ -2381,7 +2396,7 @@ else
     if [ -x /opt/remi/php$v/root/usr/sbin/php-fpm ]; then VN=$v; break; fi
   done
   if [ -n "$VN" ]; then P="php$VN-php-"; U="php$VN-php-fpm"; else P="php-"; U="php-fpm"; fi
-  dnf install -y ${P}fpm ${P}mysqlnd ${P}mbstring ${P}intl ${P}xml ${P}gd || exit 1
+  dnf install -y ${P}fpm ${P}mysqlnd ${P}pdo ${P}mbstring ${P}intl ${P}xml ${P}gd || exit 1
   for X in pecl-zip pecl-imagick-im7 pecl-imagick; do
     dnf install -y "$P$X" >/dev/null 2>&1 || echo "[VortexPanel] Note: optional package $P$X is not available -- skipped"
   done
@@ -2394,6 +2409,7 @@ echo "{dl_tarball_sha256}  /opt/vortexpanel/data/tmp/roundcube.tar.gz" | sha256s
   || { echo "[VortexPanel] Roundcube download does not match the expected checksum - not installed."; rm -f /opt/vortexpanel/data/tmp/roundcube.tar.gz; exit 1; }
 mkdir -p /var/www/roundcube
 tar -xzf /opt/vortexpanel/data/tmp/roundcube.tar.gz -C /var/www/roundcube --strip-components=1 || { echo "[VortexPanel] The downloaded archive could not be extracted."; rm -f /opt/vortexpanel/data/tmp/roundcube.tar.gz; exit 1; }
+chmod 755 /var/www/roundcube   # the archive's top folder is world-writable (777)
 rm -f /opt/vortexpanel/data/tmp/roundcube.tar.gz
 [ -f /var/www/roundcube/config/config.inc.php ] || cp /var/www/roundcube/config/config.inc.php.sample /var/www/roundcube/config/config.inc.php
 # The site points at a PHP-FPM socket that really exists (Debian, Remi SCL or
@@ -2401,13 +2417,84 @@ rm -f /opt/vortexpanel/data/tmp/roundcube.tar.gz
 # logs/; the old code chowned to apache/www-data whatever the pool ran as).
 PHP_PREF="8.4 8.3 8.5 8.2 8.1"
 __VP_PHP_SOCK__
+# Ready to use straight after install: its own SQLite database (no MySQL set-up), a unique
+# encryption key and this server's mail server (IMAP 143, SMTP 587 with STARTTLS, both on
+# this server). Only a config still at the sample values is changed; an existing set-up is
+# left alone.
+RC=/var/www/roundcube; RCC=$RC/config/config.inc.php
+PHPCLI=""
+for c in ${PV:+php$PV} ${VN:+/opt/remi/php$VN/root/usr/bin/php} php; do
+  if command -v "$c" >/dev/null 2>&1; then PHPCLI=$(command -v "$c"); break; fi
+done
+mkdir -p $RC/db
+if grep -q "mysql://roundcube:pass@localhost/roundcubemail" $RCC; then
+  DES=$(head -c 256 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 24)
+  RCC="$RCC" RC="$RC" DES="$DES" python3 - <<'RCPY' || echo "[VortexPanel] Could not write the Roundcube settings -- set them in Settings > Mail Config."
+import os, re
+p = os.environ['RCC']; c = open(p).read()
+want = {
+    'db_dsnw': "'sqlite:///%s/db/roundcube.db?mode=0640'" % os.environ['RC'],
+    'des_key': "'%s'" % os.environ['DES'],
+    'imap_host': "'localhost:143'",
+    'smtp_host': "'tls://localhost:587'",
+    'smtp_user': "'%u'",
+    'smtp_pass': "'%p'",
+    # this server's own mail certificate is usually self-signed or for the mail host name
+    'smtp_conn_options': "['ssl' => ['verify_peer' => false, 'verify_peer_name' => false]]",
+}
+for k, v in want.items():
+    line = "$config['%s'] = %s;" % (k, v)
+    pat = re.compile(r"^[ \t]*\$config\['" + re.escape(k) + r"'\][ \t]*=.*?;[ \t]*$", re.M)
+    c = pat.sub(lambda m: line, c, count=1) if pat.search(c) else c.rstrip('\n') + '\n' + line + '\n'
+open(p, 'w').write(c)
+RCPY
+fi
 chown -R "$PUSER": /var/www/roundcube/
+chmod 750 $RC/db
+if grep -q "sqlite:///$RC/db/roundcube.db" $RCC && [ -n "$PHPCLI" ]; then
+  # Roundcube creates the SQLite tables itself on its first connection; initdb.sh does the
+  # same (and reports "already exists" when they are there). What counts is the check below.
+  [ -s $RC/db/roundcube.db ] || su -s /bin/sh "$PUSER" -c "$PHPCLI $RC/bin/initdb.sh --dir=$RC/SQL" >/dev/null 2>&1
+  if su -s /bin/sh "$PUSER" -c "$PHPCLI -r '\$d=new PDO(\"sqlite:$RC/db/roundcube.db\"); exit(\$d->query(\"SELECT 1 FROM users LIMIT 1\")===false ? 1 : 0);'" 2>/dev/null; then
+    echo "[VortexPanel] Roundcube database ready ($RC/db/roundcube.db)"
+  else
+    echo "[VortexPanel] Could not create the Roundcube database ($RC/db/roundcube.db) -- the login page will show a database error."
+  fi
+fi
 __VP_SEL_RC__
 __VP_SEL_WEBMAIL__
 if systemctl is-active --quiet nginx && [ -n "$SOCK" ]; then
   mkdir -p /etc/nginx/conf.d
   __VP_NGINX_POOL__
   __VP_SEL_PORT_8083__
+  if [ -d /var/www/roundcube/public_html ]; then
+  # Roundcube 1.7+: only public_html is served; styles and scripts come through
+  # static.php/<path> (PATH_INFO). Pointing the site at /var/www/roundcube showed
+  # "Please, configure your HTTP server to point to the /public_html directory".
+  cat > /etc/nginx/conf.d/roundcube.conf <<RCEOF
+server {
+    listen 8083;
+    server_name _;
+    root /var/www/roundcube/public_html;
+    index index.php;
+    client_max_body_size 25m;
+    location = /favicon.ico { rewrite ^ /static.php/skins/elastic/images/favicon.ico last; }
+    location = /installer.php { deny all; }
+    location ~ /\. { deny all; }
+    location ~ ^(.+\.php)(/.*)?\$ {
+        fastcgi_split_path_info ^(.+\.php)(/.*)\$;
+        set \$rc_path_info \$fastcgi_path_info;
+        try_files \$fastcgi_script_name =404;
+        include fastcgi_params;
+        fastcgi_param PATH_INFO \$rc_path_info;
+        fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
+        # attachments up to the 25 MB the site accepts (PHP's default is 2 MB); this site only
+        fastcgi_param PHP_VALUE "upload_max_filesize=25M \n post_max_size=26M";
+        fastcgi_pass unix:$SOCK;
+    }
+}
+RCEOF
+  else
   cat > /etc/nginx/conf.d/roundcube.conf <<RCEOF
 server {
     listen 8083;
@@ -2415,21 +2502,23 @@ server {
     root /var/www/roundcube;
     index index.php;
     client_max_body_size 25m;
-    location ~ ^/(config|temp|logs|bin|SQL|installer)/ { deny all; }
+    location ~ ^/(config|temp|logs|bin|SQL|installer|db)/ { deny all; }
     location ~ /\. { deny all; }
     location ~ \.php\$ {
         include fastcgi_params;
         fastcgi_pass unix:$SOCK;
         fastcgi_index index.php;
         fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
+        fastcgi_param PHP_VALUE "upload_max_filesize=25M \n post_max_size=26M";
     }
 }
 RCEOF
+  fi
   if nginx -t 2>&1; then
     systemctl reload nginx
     (command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active" && ufw allow 8083/tcp comment "Roundcube") >/dev/null 2>&1
     (command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1 && firewall-cmd --permanent --add-port=8083/tcp && firewall-cmd --add-port=8083/tcp) >/dev/null 2>&1
-    echo "[VortexPanel] Roundcube is served by nginx at http://YOUR-SERVER-IP:8083 -- finish the setup in Settings (IMAP/SMTP server, database)."
+    echo "[VortexPanel] Roundcube is ready at http://$(hostname -I 2>/dev/null | awk '{print $1}'):8083 -- sign in with a mailbox address and its password (Mail page)."
   else
     rm -f /etc/nginx/conf.d/roundcube.conf
     echo "[VortexPanel] nginx rejected the Roundcube site config (shown above) -- removed it again, nginx is unchanged."
@@ -2687,7 +2776,8 @@ _VP_SNIPPETS = {
                       selinux_label_cmd('/usr/share/phpmyadmin/tmp', writable=True),
     '__VP_SEL_ADM__': selinux_label_cmd('/usr/share/adminer', writable=False),
     '__VP_SEL_RC__': selinux_label_cmd('/var/www/roundcube/temp', writable=True) + '; ' +
-                     selinux_label_cmd('/var/www/roundcube/logs', writable=True),
+                     selinux_label_cmd('/var/www/roundcube/logs', writable=True) + '; ' +
+                     selinux_label_cmd('/var/www/roundcube/db', writable=True),
     '__VP_PHP_SOCK__': _PHP_SOCK_SH,
     '__VP_PUREDB__': _PUREDB_SH,
     '__VP_NGINX_POOL__': _NGINX_POOL_SH,
@@ -5039,7 +5129,8 @@ def _get_module_settings_impl(mod_id):
         return jsonify({'ok':True,
             'port':port, 'url': 'http://YOUR-IP:'+port,
             'imap_host':rc_get('imap_host') or 'localhost', 'smtp_host':rc_get('smtp_host') or 'localhost',
-            'smtp_port':rc_get('smtp_port') or '587',
+            # Roundcube 1.6+ reads the port from smtp_host ("tls://host:587"); smtp_port is gone
+            'smtp_port':(_re.search(r':(\d+)$', rc_get('smtp_host') or '') or [None, rc_get('smtp_port') or '587'])[1],
             'skin':rc_get('skin') or 'elastic', 'db_dsn':rc_get('db_dsnw') or '',
             'current_php':current_php, 'php_versions':php_versions,
             'skins':skins, 'conf_path':rc_conf,
@@ -5499,8 +5590,15 @@ def _save_module_settings_impl(mod_id):
         c = _st_read(_RC_CONF, None)
         if c is None:
             return _res(False, f'{_RC_CONF} not found -- is Roundcube installed?')
-        fields = {'imap_host': d.get('imap_host'), 'smtp_host': d.get('smtp_host'),
-                  'smtp_port': d.get('smtp_port'), 'skin': d.get('skin'), 'db_dsnw': d.get('db_dsn')}
+        # Roundcube 1.6+ has no smtp_port: the port is part of smtp_host ("tls://host:587")
+        sh_, sp_ = str(d.get('smtp_host') or '').strip(), str(d.get('smtp_port') or '').strip()
+        if sp_:
+            if not _st_valid_port(sp_):
+                return _res(False, 'Invalid SMTP port.')
+            if sh_:
+                sh_ = re.sub(r':\d+$', '', sh_) + ':' + str(int(sp_))
+        fields = {'imap_host': d.get('imap_host'), 'smtp_host': sh_ or None,
+                  'skin': d.get('skin'), 'db_dsnw': d.get('db_dsn')}
         for k, v in fields.items():
             if v is None or str(v).strip() == '':
                 continue
@@ -6155,3 +6253,107 @@ if __name__ == '__main__':
         sys.exit(_cli_update_crs())
     print('usage: python3 -m panel.routes.modules update-crs')
     sys.exit(2)
+
+
+# --- Roundcube installed by earlier versions ---------------------------------------------
+_RC_SAMPLE_DSN = 'mysql://roundcube:pass@localhost/roundcubemail'
+
+
+def repair_roundcube(log=print):
+    """Bring a Roundcube installed before 3.13.0 up to what the installer does now. Idempotent;
+    runs at panel start. Returns the list of changes.
+
+    * Roundcube 1.7+ serves only public_html: the old site pointed at /var/www/roundcube and
+      showed "Please, configure your HTTP server to point to the /public_html directory".
+    * attachments up to 25 MB (PHP's default 2 MB was the real limit).
+    * a config still at the sample database (MySQL user "roundcube" that was never created,
+      so sign-in failed with a database error) gets its own SQLite database and this
+      server's mail server, as a new install does -- only when that PHP has SQLite.
+    """
+    changes = []
+    conf, rc = '/etc/nginx/conf.d/roundcube.conf', _RC_DIR
+    try:
+        site = open(conf).read()
+    except OSError:
+        site = None
+    if site is not None and os.path.isfile(os.path.join(rc, 'public_html', 'index.php')) \
+            and re.search(r'^\s*root\s+/var/www/roundcube\s*;', site, re.M):
+        port = (re.search(r'listen\s+(\d+)', site) or [None, '8083'])[1]
+        m = re.search(r'fastcgi_pass\s+(unix:[^;\s]+)', site)
+        if m:
+            new = ('server {\n'
+                   f'    listen {port};\n'
+                   '    server_name _;\n'
+                   f'    root {rc}/public_html;\n'
+                   '    index index.php;\n'
+                   '    client_max_body_size 25m;\n'
+                   '    location = /favicon.ico { rewrite ^ /static.php/skins/elastic/images/favicon.ico last; }\n'
+                   '    location = /installer.php { deny all; }\n'
+                   '    location ~ /\\. { deny all; }\n'
+                   '    location ~ ^(.+\\.php)(/.*)?$ {\n'
+                   '        fastcgi_split_path_info ^(.+\\.php)(/.*)$;\n'
+                   '        set $rc_path_info $fastcgi_path_info;\n'
+                   '        try_files $fastcgi_script_name =404;\n'
+                   '        include fastcgi_params;\n'
+                   '        fastcgi_param PATH_INFO $rc_path_info;\n'
+                   '        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n'
+                   '        fastcgi_param PHP_VALUE "upload_max_filesize=25M \\n post_max_size=26M";\n'
+                   f'        fastcgi_pass {m.group(1)};\n'
+                   '    }\n'
+                   '}\n')
+            ok, msg = _st_apply({conf: new}, test_cmd='nginx -t 2>&1', svc='nginx', action='reload')
+            if ok:
+                changes.append('Roundcube site now serves public_html (Roundcube 1.7)')
+                site = new
+            else:
+                log(f'[VortexPanel] Roundcube site not changed (nginx -t failed): {msg}')
+    if site is not None and 'PHP_VALUE' not in site and 'fastcgi_pass' in site:
+        new = re.sub(r'^([ \t]*)(fastcgi_pass[^\n]*\n)',
+                     lambda mm: f'{mm.group(1)}fastcgi_param PHP_VALUE "upload_max_filesize=25M \\n post_max_size=26M";\n'
+                                f'{mm.group(1)}{mm.group(2)}', site, count=1, flags=re.M)
+        if new != site and _st_apply({conf: new}, test_cmd='nginx -t 2>&1', svc='nginx', action='reload')[0]:
+            changes.append('Roundcube attachments up to 25 MB')
+            site = new
+    # the sample database: give it SQLite like a new install, when PHP can do it
+    try:
+        cfg = open(_RC_CONF).read()
+    except OSError:
+        cfg = None
+    if cfg is not None and _RC_SAMPLE_DSN in cfg and site is not None:
+        ver = _st_conf_php(site)
+        phpbin = next((l['bin'] for l in installed_php_layouts() if l['ver'] == ver and os.path.exists(l['bin'])), '') \
+            or shutil.which('php') or ''
+        mods = sh(f'"{phpbin}" -m 2>/dev/null') if phpbin else ''
+        if 'pdo_sqlite' not in (mods or ''):
+            log('[VortexPanel] Roundcube still uses the sample database and PHP has no SQLite; '
+                'reinstall Roundcube from the App Store to set up its database')
+        else:
+            import secrets as _secrets, string as _string
+            want = {
+                'db_dsnw': f"'sqlite:///{rc}/db/roundcube.db?mode=0640'",
+                'des_key': "'" + ''.join(_secrets.choice(_string.ascii_letters + _string.digits) for _ in range(24)) + "'",
+                'imap_host': "'localhost:143'",
+                'smtp_host': "'tls://localhost:587'",
+                'smtp_user': "'%u'",
+                'smtp_pass': "'%p'",
+                'smtp_conn_options': "['ssl' => ['verify_peer' => false, 'verify_peer_name' => false]]",
+            }
+            new = cfg
+            for k, v in want.items():
+                line = f"$config['{k}'] = {v};"
+                pat = re.compile(r"^[ \t]*\$config\['" + re.escape(k) + r"'\][ \t]*=.*?;[ \t]*$", re.M)
+                new = pat.sub(lambda _m: line, new, count=1) if pat.search(new) else new.rstrip('\n') + '\n' + line + '\n'
+            try:
+                owner = os.stat(os.path.join(rc, 'temp'))
+                os.makedirs(os.path.join(rc, 'db'), mode=0o750, exist_ok=True)
+                os.chown(os.path.join(rc, 'db'), owner.st_uid, owner.st_gid)
+            except OSError:
+                pass
+            ok, msg = _st_apply({_RC_CONF: new}, test_cmd=f'"{phpbin}" -l {_RC_CONF} 2>&1')
+            if ok:
+                changes.append('Roundcube now has its own database (SQLite) and uses this server\'s mail server')
+            else:
+                log(f'[VortexPanel] Roundcube settings not changed: {msg}')
+    for c in changes:
+        log('[VortexPanel] ' + c)
+    return changes

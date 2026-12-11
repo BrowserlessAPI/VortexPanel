@@ -5,6 +5,10 @@ from datetime import timedelta
 sys.path.insert(0, os.path.dirname(__file__))
 
 from flask import Flask, request, g, jsonify, session, redirect, send_from_directory, Response
+# every plain `nginx` the panel runs (nginx -t, certbot's nginx plugin) is the VortexPanel
+# Nginx when it is installed, even if an OS nginx package took /usr/sbin/nginx
+from panel.vortex_nginx import use_vx_path as _vp_use_vx_path
+_vp_use_vx_path()
 try:
     from flask_compress import Compress
     _compress_available = True
@@ -279,6 +283,12 @@ def create_app():
                         print(f'[VortexPanel] permissions repaired on {len(fixed)} build files and folders')
                 except Exception as e:  # noqa: BLE001
                     print('[VortexPanel] permission repair failed:', e)
+                # Roundcube installed before 3.13.0: public_html site, attachments, database
+                try:
+                    from panel.routes.modules import repair_roundcube
+                    repair_roundcube(lambda m: print(m))
+                except Exception as e:  # noqa: BLE001
+                    print('[VortexPanel] Roundcube repair failed:', e)
                 # PHP2Shell: keep upload progress off in every PHP and pool (idempotent:
                 # changes and reloads only what is missing, e.g. a pool added since)
                 try:

@@ -421,7 +421,10 @@ def _issue_cert(domain, email):
                        'use the OpenLiteSpeed WebAdmin console (port 7080) or upload a certificate in the Config tab.'), 'unsupported'
     token, proxied = cf_check_proxied(domain)
     if ws == 'nginx':
-        _ensure_certbot('nginx')
+        # with the VortexPanel Nginx build, certbot's nginx plugin is never installed: it
+        # depends on the OS "nginx" package, which then takes over /usr/sbin/nginx
+        from panel import vortex_nginx as _vxn
+        _ensure_certbot('' if _vxn.vx_bin() else 'nginx')
     if ws == 'apache':
         _ensure_certbot('apache')
         if token and proxied and _ensure_dns_cloudflare_plugin():
@@ -443,9 +446,8 @@ def _issue_cert(domain, email):
     if token and proxied:
         # DNS-01 via Cloudflare
         if not _ensure_dns_cloudflare_plugin():
-            out = _run_out(f'certbot --nginx {_d_args(domain)} --non-interactive --agree-tos -m {email} 2>&1', t=120)
-            ok = 'Congratulations' in out or 'Certificate not yet due' in out or 'Successfully' in out
-            return ok, out, 'http (dns-plugin install failed, fallback)'
+            ok, out, how = _nginx_http(domain, email)
+            return ok, out, how + ' (dns-plugin install failed, fallback)'
 
         cred_path = _write_cf_credentials(domain, token)
         out = _run_out(
@@ -464,9 +466,49 @@ def _issue_cert(domain, email):
         return ok, out, 'dns-cloudflare'
 
     # HTTP-01 (default / not proxied / no token)
-    out = _run_out(f'certbot --nginx {_d_args(domain)} --non-interactive --agree-tos -m {email} 2>&1', t=120)
-    ok = 'Congratulations' in out or 'Certificate not yet due' in out or 'Successfully' in out
-    return ok, out, 'http'
+    return _nginx_http(domain, email)
+
+
+def _certbot_ok(out):
+    return 'Congratulations' in out or 'Certificate not yet due' in out or 'Successfully' in out
+
+
+def _nginx_http(domain, email):
+    """HTTP validation for an nginx site. With the VortexPanel Nginx build: certbot's nginx
+    plugin uses the VortexPanel binary (--nginx-ctl, kept for renewals); without the plugin the
+    certificate is issued through the website folder (webroot), or with nginx stopped for the
+    few seconds of the check when the folder does not answer (reverse proxy), and the panel
+    adds the HTTPS block. The plugin is never installed then (see panel/vortex_nginx.py)."""
+    from panel import vortex_nginx as _vxn
+    if not _vxn.vx_bin():
+        out = _run_out(f'certbot --nginx {_d_args(domain)} --non-interactive --agree-tos -m {email} 2>&1', t=120)
+        return _certbot_ok(out), out, 'http'
+    pre = ''.join(f'[VortexPanel] {n}\n' for n in _vxn.repair())
+    _vxn.use_vx_path()
+    if 'nginx' in sh('certbot plugins 2>/dev/null'):
+        out = pre + _run_out(f'certbot --nginx {_vxn.ctl_args()} {_d_args(domain)} '
+                             f'--non-interactive --agree-tos -m {email} 2>&1', t=120)
+        return _certbot_ok(out), out, 'http'
+    from panel.routes import acme as _acme
+    root, names, note = _acme.http_preflight(domain)
+    d = ' '.join('-d ' + shlex.quote(n) for n in names)
+    if root:
+        out = pre + _run_out(f'certbot certonly --webroot -w {shlex.quote(root)} {d} {_reload_hook("nginx")} '
+                             f'--non-interactive --agree-tos -m {email} 2>&1', t=180)
+        how = 'http (webroot)'
+    else:
+        out = (pre + f'[VortexPanel] {note.strip()}\n'
+               '[VortexPanel] Checking with certbot on port 80 instead: nginx stops for a few seconds '
+               '(also on each renewal).\n')
+        out += _run_out("certbot certonly --standalone --pre-hook 'systemctl stop nginx' "
+                        f"--post-hook 'systemctl start nginx' {d} --non-interactive --agree-tos -m {email} 2>&1", t=180)
+        how = 'http (standalone)'
+    ok = _certbot_ok(out)
+    if ok and not _inject_ssl_block(domain, f'/etc/letsencrypt/live/{domain}/fullchain.pem',
+                                    f'/etc/letsencrypt/live/{domain}/privkey.pem'):
+        ok = False
+        out += '\n[VortexPanel] Certificate issued, but adding HTTPS to the nginx site failed (nginx -t).'
+    return ok, out, how
 
 
 def _validate_cert_pair(cert, key):

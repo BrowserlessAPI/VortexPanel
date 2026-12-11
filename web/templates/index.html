@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0f172a" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f8fafc" media="(prefers-color-scheme: light)">
-<title>VortexPanel</title>
+<title>{{ panel_name or 'VortexPanel' }}</title>
 <script>
 /* Apply the saved theme before the first paint so the page never flashes light. */
 (function(){
@@ -46,7 +46,7 @@
     <div class="login-logo">
       <div class="logo-icon"><svg class="vp-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></div>
       <div>
-        <div style="font-weight:700;font-size:18px">VortexPanel</div>
+        <div style="font-weight:700;font-size:18px" data-vp-brand>{{ panel_name or 'VortexPanel' }}</div>
         <div style="font-size:11px;color:var(--text-muted)">Server Management Panel</div>
       </div>
     </div>
@@ -118,7 +118,7 @@
     <div class="sidebar-logo">
       <div class="logo-icon"><svg class="vp-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></div>
       <div>
-        <div class="logo-text">VortexPanel</div>
+        <div class="logo-text" data-vp-brand>{{ panel_name or 'VortexPanel' }}</div>
         <div class="logo-ver" x-text="panelVersion||'{{ panel_version }}'"></div>
       </div>
     </div>
@@ -5819,7 +5819,7 @@
                       <span style="font-size:28px"><svg class="vp-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg></span>
                       <div style="flex:1">
                         <div style="font-size:13px;font-weight:600;margin-bottom:4px">Webmail Access URL</div>
-                        <div style="font-size:12px;color:var(--text-muted)" x-text="'http://YOUR-IP:' + (settingsModal.rcData?.port||'8083')"></div>
+                        <div style="font-size:12px;color:var(--text-muted)" x-text="'http://' + location.hostname + ':' + (settingsModal.rcData?.port||'8083')"></div>
                       </div>
                       <a :href="'http://'+location.hostname+':'+(settingsModal.rcData?.port||'8083')" target="_blank"
                          style="padding:7px 16px;background:var(--accent);color:#fff;border-radius:7px;font-size:12px;font-weight:600;text-decoration:none">Open ></a>
@@ -5832,7 +5832,7 @@
                       </div>
                       <div style="background:var(--bg-raised);border:1px solid var(--border);border-radius:8px;padding:14px">
                         <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px">SMTP Server</div>
-                        <div style="font-size:13px;font-weight:600" x-text="(settingsModal.rcData?.smtp_host||'Not configured')+':'+(settingsModal.rcData?.smtp_port||'')"></div>
+                        <div style="font-size:13px;font-weight:600" x-text="settingsModal.rcData?.smtp_host||'Not configured'"></div>
                       </div>
                       <div style="background:var(--bg-raised);border:1px solid var(--border);border-radius:8px;padding:14px">
                         <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px">Active Skin</div>
@@ -10391,19 +10391,28 @@
             <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--border-light)">
               <div>
                 <div style="font-size:12px;font-weight:500;color:var(--text-primary)">SSL Certificate</div>
-                <div style="font-size:11px;color:var(--text-muted)" x-text="ssl.type==='none'?'Not configured':ssl.type==='letsencrypt'?'Let\'s Encrypt':'Self-signed'"></div>
+                <div style="font-size:11px;color:var(--text-muted)" x-text="ssl.type==='none'?'Not configured':ssl.type==='letsencrypt'?'Let\'s Encrypt (trusted by browsers)':ssl.trusted?'Trusted certificate':'Self-signed'"></div>
               </div>
               <div style="display:flex;align-items:center;gap:8px">
-                <span x-show="ssl.enabled" class="badge badge-green" style="font-size:10px">Active</span>
+                <span x-show="ssl.enabled && ssl.trusted" class="badge badge-green" style="font-size:10px">Trusted</span>
+                <span x-show="ssl.enabled && !ssl.trusted" class="badge badge-yellow" style="font-size:10px" title="Encrypted, but browsers show Not secure">Self-signed</span>
                 <span x-show="!ssl.enabled" class="badge badge-gray" style="font-size:10px">Inactive</span>
                 <button x-show="ssl.enabled" class="btn btn-ghost btn-xs" @click="disableSSL()">Disable</button>
               </div>
+            </div>
+            <!-- Self-signed: say plainly why the browser warns, and how to fix it -->
+            <div x-show="ssl.enabled && !ssl.trusted" style="margin:8px 0;padding:9px 11px;border-radius:var(--radius);background:rgba(245,158,11,.10);border:1px solid rgba(245,158,11,.35);font-size:11px;line-height:1.5;color:var(--text-primary)">
+              <b>Browsers show "Not secure" for this certificate.</b> The connection is encrypted, but a self-signed certificate is not issued by a certificate authority, so no browser can verify it. Get a free trusted certificate from Let's Encrypt below.
+            </div>
+            <div x-show="ssl.enabled && ssl.trusted && (ssl.names||[]).length && !(ssl.names||[]).includes(location.hostname)" style="margin:8px 0;padding:9px 11px;border-radius:var(--radius);background:rgba(245,158,11,.10);border:1px solid rgba(245,158,11,.35);font-size:11px;line-height:1.5">
+              This certificate is for <b x-text="(ssl.names||[]).join(', ')"></b>, but you opened the panel at <b x-text="location.hostname"></b>, so the browser warns. Open the panel at
+              <a :href="'https://'+(ssl.names||[])[0]+':'+(cfg.port||8888)+'/#settings'" x-text="'https://'+(ssl.names||[])[0]+':'+(cfg.port||8888)"></a>.
             </div>
             <!-- Access URL — always shows the SAME custom port, never 443 -->
             <div style="padding:10px 0;border-bottom:1px solid var(--border-light);background:var(--bg-raised);margin:0 -2px;padding-left:8px;padding-right:8px;border-radius:6px">
               <div style="font-size:10px;color:var(--text-muted);margin-bottom:3px">Access the panel at:</div>
               <div style="font-family:var(--font-mono);font-size:12px;font-weight:600;color:var(--accent)">
-                <span x-text="ssl.enabled?'https://':'http://'"></span><span x-text="system.ip||'your-server-ip'"></span>:<span x-text="cfg.port||8888"></span>
+                <span x-text="ssl.enabled?'https://':'http://'"></span><span x-text="(ssl.enabled && ssl.trusted && (ssl.names||[])[0]) || system.ip || 'your-server-ip'"></span>:<span x-text="cfg.port||8888"></span>
               </div>
               <div style="font-size:10px;color:var(--text-muted);margin-top:3px">
                 Enabling HTTPS keeps your custom port — it never switches to the well-known port 443, so the panel stays hidden from generic port scans.
@@ -10413,27 +10422,27 @@
             <div x-show="ssl.enabled && ssl.days_left >= 0" style="padding:8px 0;border-bottom:1px solid var(--border-light)">
               <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:3px">
                 <span style="color:var(--text-muted)">Validity</span>
-                <span :style="vpCss(ssl.days_left<30?'color:var(--red)':'color:var(--green)')" x-text="ssl.days_left+' days remaining'"></span>
+                <span :style="vpCss(!ssl.trusted?'color:var(--text-muted)':ssl.days_left<(ssl.days_left<=7?3:30)?'color:var(--red)':'color:var(--green)')" x-text="ssl.days_left+' days remaining'+(ssl.trusted&&ssl.days_left<=7?' (renewed automatically)':'')"></span>
               </div>
-              <div style="height:4px;background:var(--bg-hover);border-radius:2px"><div :style="vpCss('width:'+Math.min(100,ssl.days_left/36.5)+'%;height:100%;border-radius:2px;background:'+(ssl.days_left<30?'var(--red)':'var(--green)'))"></div></div>
+              <div x-show="ssl.trusted" style="height:4px;background:var(--bg-hover);border-radius:2px"><div :style="vpCss('width:'+Math.min(100,ssl.days_left/0.9)+'%;height:100%;border-radius:2px;background:var(--green)')"></div></div>
             </div>
-            <!-- Issue buttons -->
-            <div x-show="!ssl.enabled" style="padding:10px 0">
+            <!-- Issue buttons: also shown while a self-signed certificate is active -->
+            <div x-show="!ssl.enabled || !ssl.trusted" x-init="$watch('ssl.enabled', () => { if (!sslDomain) sslDomain = ssl.panel_domain || cfg.panel_domain || system.ip || '' })" style="padding:10px 0">
               <div class="form-group">
                 <div class="form-label">Domain or IP address</div>
-                <input class="form-input" x-model="sslDomain" placeholder="panel.yourdomain.com or 203.0.113.10" style="font-size:12px" />
+                <input class="form-input" x-model="sslDomain" @focus="if(!sslDomain) sslDomain = ssl.panel_domain || cfg.panel_domain || system.ip || ''" placeholder="panel.yourdomain.com or 203.0.113.10" style="font-size:12px" />
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
-                <button class="btn btn-primary btn-sm" :disabled="!!(ssl.loading)" @click="genSelfSigned()">
-                  <span x-show="ssl.loading && ssl.type_loading==='selfsigned'">Generating…</span>
-                  <span x-show="!(ssl.loading && ssl.type_loading==='selfsigned')">Self-signed cert</span>
-                </button>
-                <button class="btn btn-ghost btn-sm" :disabled="!!(ssl.loading || !sslDomain)" @click="issueLetsEncrypt()" style="font-size:11px">
+                <button class="btn btn-primary btn-sm" :disabled="!!(ssl.loading || !sslDomain)" @click="issueLetsEncrypt()">
                   <span x-show="ssl.loading && ssl.type_loading==='le'">Issuing…</span>
-                  <span x-show="!(ssl.loading && ssl.type_loading==='le')">Let's Encrypt</span>
+                  <span x-show="!(ssl.loading && ssl.type_loading==='le')">Get trusted certificate (Let's Encrypt)</span>
+                </button>
+                <button x-show="!ssl.enabled" class="btn btn-ghost btn-sm" :disabled="!!(ssl.loading)" @click="genSelfSigned()" style="font-size:11px">
+                  <span x-show="ssl.loading && ssl.type_loading==='selfsigned'">Generating…</span>
+                  <span x-show="!(ssl.loading && ssl.type_loading==='selfsigned')">Self-signed</span>
                 </button>
               </div>
-              <div style="font-size:10px;color:var(--text-muted);margin-top:6px">Let's Encrypt needs port 80 open for validation (unrelated to the panel's own port). A certificate for an IP address is valid for 6 days and renewed automatically every few days; the panel restarts for a moment after each renewal. Self-signed: leave the field blank to use the server IP.</div>
+              <div style="font-size:10px;color:var(--text-muted);margin-top:6px">Let's Encrypt is free and trusted by every browser. It needs port 80 open for validation (unrelated to the panel's own port) and, for a domain, a DNS record pointing to this server; open the panel at that domain afterwards. A certificate for an IP address is valid for 6 days and renewed automatically every few days; the panel restarts for a moment after each renewal. Self-signed works without any of that, but browsers show "Not secure".</div>
               <div x-show="ssl.msg" style="margin-top:8px;font-size:11px;padding:7px 10px;border-radius:var(--radius);white-space:pre-wrap;max-height:220px;overflow:auto"
                    :style="vpCss(ssl.ok?'background:rgba(16,185,129,.08);color:var(--green)':'background:rgba(239,68,68,.08);color:var(--red)')"
                    x-text="ssl.msg"></div>

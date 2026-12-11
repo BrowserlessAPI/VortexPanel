@@ -5517,7 +5517,7 @@ function settingsPage() {
     panelVersion: 'v3.2.0',
     cfg: {panel_name:'VortexPanel', port:8888, ssl_enabled:false, auto_update:true, timezone:'UTC', panel_domain:'', security_path:''},
     system: {hostname:'', os:'', kernel:'', cpu:'', ip:'', uptime:'', timezone:'UTC', server_time:''},
-    ssl: {enabled:false, type:'none', days_left:-1, expiry:'', loading:false, msg:'', ok:false, type_loading:''},
+    ssl: {enabled:false, type:'none', trusted:false, names:[], panel_domain:'', days_left:-1, expiry:'', loading:false, msg:'', ok:false, type_loading:''},
     sslDomain: '',
     newPort: '',
     portApplying: false, portMsg: '', portMsgOk: true,
@@ -5617,6 +5617,7 @@ function settingsPage() {
 
     async saveSettings() {
       const r = await put('/api/settings', {panel_name:this.cfg.panel_name, auto_update:this.cfg.auto_update, timezone:this.cfg.timezone});
+      if (r.ok) this.applyPanelName(r.panel_name || this.cfg.panel_name);
       toast(r.ok?'Settings saved':(r.error||'Failed'), r.ok?'success':'error');
     },
 
@@ -5638,7 +5639,16 @@ function settingsPage() {
 
     async savePanelName() {
       const r = await put('/api/settings', {panel_name:this.cfg.panel_name});
+      if (r.ok) this.applyPanelName(r.panel_name || this.cfg.panel_name);
       toast(r.ok?'Panel name saved':(r.error||'Failed'), r.ok?'success':'error');
+    },
+
+    // sidebar, sign-in box and browser tab show the saved name (the page renders it too)
+    applyPanelName(name) {
+      name = (name || '').trim() || 'VortexPanel';
+      this.cfg.panel_name = name;
+      document.querySelectorAll('[data-vp-brand]').forEach(el => { el.textContent = name; });
+      document.title = name;
     },
 
     async changePort() {
@@ -5744,7 +5754,8 @@ function settingsPage() {
       this.ssl.loading=true; this.ssl.type_loading='le'; this.ssl.ok=true; this.ssl.msg='Issuing certificate and applying changes…';
       const r = await post('/api/settings/ssl/letsencrypt', {domain:this.sslDomain});
       if (!r.ok) { this.ssl.loading=false; this.ssl.ok=false; this.ssl.msg=r.error||'Failed'; toast('Failed: '+(r.error||''), 'error'); return; }
-      await this.pollSslApply(r.apply_id, 'https', false);
+      // a domain certificate is valid at that domain: reconnect there, not at the IP
+      await this.pollSslApply(r.apply_id, 'https', false, this.sslDomain.trim());
     },
 
     // The panel restarts on the other scheme on the SAME port, so once the
@@ -5752,9 +5763,9 @@ function settingsPage() {
     // the server verifies the switch and rolls back if the panel doesn't
     // come up - in that case the old scheme answers again and apply-log
     // says why, which is the only failure this page can observe.
-    async pollSslApply(applyId, targetScheme, selfSigned) {
+    async pollSslApply(applyId, targetScheme, selfSigned, targetHost) {
       const port = this.cfg.port || 8888;
-      const targetUrl = `${targetScheme}://${window.location.hostname}:${port}/#settings`;
+      const targetUrl = `${targetScheme}://${targetHost || window.location.hostname}:${port}/#settings`;
       this.ssl.msg = `Restarting the panel on ${targetScheme.toUpperCase()}…`;
       let wentDown = 0;
       for (let i = 0; i < 40; i++) {
