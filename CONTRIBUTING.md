@@ -38,6 +38,12 @@ python3 app.py
 
 Panel runs at `http://127.0.0.1:8888`. Admin password is printed on first run and saved to `admin_password.txt`.
 
+### Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
 ---
 
 ## Code style

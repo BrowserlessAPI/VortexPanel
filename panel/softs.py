@@ -31,6 +31,7 @@ It also runs on its own (the build pipeline tests every zip with it):
 """
 import base64
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -1407,7 +1408,71 @@ def uninstall(app, slot=None, log=None, init=None):
                 os.rmdir(os.path.join(BASE, app))
             except OSError:
                 pass
+            if app == 'nginx':
+                try:
+                    drop_removed_build_modules(log=log)
+                except Exception as e:  # noqa: BLE001 - the build is removed either way
+                    _say(log, f'nginx.conf was not checked for modules of the removed build: {e}')
         _save_state(st)
+
+
+_LOAD_FROM_BUILD = r'^[ \t]*load_module[ \t]+["\']?{base}/[^;\n]*;[^\n]*(?:\n|$)'
+_WAF_ON = re.compile(r'^[ \t]*modsecurity[ \t]+(?:on|off);[^\n]*(?:\n|$)', re.M)
+_WAF_RULES_MAIN = re.compile(r'^[ \t]*modsecurity_rules_file[ \t]+/etc/nginx/modsec/[^\n]*(?:\n|$)', re.M)
+# the whole directive, also an inline rule set in quotes over several lines
+_WAF_RULES_SITE = re.compile(r'^[ \t]*modsecurity_rules(?:_file)?[ \t]+(?:\'[^\']*\'|"[^"]*"|[^;\'"])*;[^\n]*(?:\n|$)', re.M)
+
+
+def drop_removed_build_modules(etc='/etc/nginx', log=None, base=None):
+    """After the VortexPanel Nginx build is removed, nginx.conf must not load modules from its
+    folder: the next nginx would fail "nginx -t" (a version error while another nginx binary
+    is at /usr/sbin/nginx, "cannot open shared object file" once the folder is gone). The WAF
+    loads the ModSecurity module from .../nginx/current/modules, so its directives go too
+    (the same lines the WAF page removes when the WAF is uninstalled); the WAF page installs it
+    again for the nginx now in use. nginx.conf is kept as nginx.conf.vortex-before-uninstall.
+    Returns the files changed."""
+    base = (base or os.path.join(BASE, 'nginx')).rstrip('/')
+    conf = os.path.join(etc, 'nginx.conf')
+    try:
+        with open(conf) as f:
+            text = f.read()
+    except OSError:
+        return []
+    load_re = re.compile(_LOAD_FROM_BUILD.format(base=re.escape(base)), re.M)
+    lines = load_re.findall(text)
+    if not lines:
+        return []
+    waf = any('ngx_http_modsecurity_module.so' in l for l in lines)
+    new = load_re.sub('', text)
+    if waf:
+        new = _WAF_RULES_MAIN.sub('', _WAF_ON.sub('', new))
+    shutil.copy2(conf, conf + '.vortex-before-uninstall')
+    with open(conf, 'w') as f:
+        f.write(new)
+    changed = [conf]
+    if waf:
+        seen = {os.path.realpath(conf)}
+        for pat in ('conf.d/*.conf', 'vortex/*.conf', 'sites-enabled/*', 'sites-available/*'):
+            for fp in sorted(glob.glob(os.path.join(etc, pat))):
+                real = os.path.realpath(fp)
+                if real in seen or not os.path.isfile(real):
+                    continue
+                seen.add(real)
+                try:
+                    with open(real) as f:
+                        t = f.read()
+                except (OSError, UnicodeDecodeError):
+                    continue
+                n = _WAF_RULES_SITE.sub('', _WAF_ON.sub('', t))
+                if n != t:
+                    with open(real, 'w') as f:
+                        f.write(n)
+                    changed.append(real)
+        _say(log, 'The WAF (ModSecurity) is off: its module was part of the removed Nginx build. '
+                  'Install it again from the WAF page for the Nginx now in use.')
+    _say(log, f'nginx.conf no longer loads modules from the removed Nginx build '
+              f'(the previous file is {conf}.vortex-before-uninstall)')
+    return changed
 
 
 def pinned(app, cat=None):
