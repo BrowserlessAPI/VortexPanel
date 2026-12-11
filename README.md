@@ -214,10 +214,6 @@ The installer auto-detects your OS and package manager. On RHEL 8-family systems
 
 Use Settings > Panel Update (or `vortexpanel update`). Only signed release tags are installed; the previous version is restored automatically if the new one does not start, and `vortexpanel rollback` goes back by hand.
 
-### Nginx and Let's Encrypt
-
-When Nginx is the VortexPanel build (in `/usr/local/vortex/nginx`), the operating system's own nginx package must not be installed next to it: its `/usr/sbin/nginx` would replace the VortexPanel one, and every `nginx` command, certbot's configuration test included, would then run a binary of another version that refuses the ModSecurity module (`module ".../ngx_http_modsecurity_module.so" version ... instead of ...`). On Debian and Ubuntu the panel installs a small marker package, `vortexpanel-nginx`, that tells apt the VortexPanel build is the installed nginx, so the certbot nginx plugin no longer brings a second nginx with it. Before every Let's Encrypt request, and before an Nginx update, the panel checks for this and repairs it. From the shell, `vortexpanel nginx` shows the state and `vortexpanel nginx repair` fixes it: the operating system nginx package is removed (the certbot plugin and `/etc/nginx` stay; a copy of `/etc/nginx` is kept as `/etc/nginx.vortex-before-repair-<time>.tar.gz`), `/usr/sbin/nginx` links to the VortexPanel binary again, the configuration is tested and Nginx is restarted.
-
 ### API
 
 Create a key in Users & API and send it as a bearer token:
