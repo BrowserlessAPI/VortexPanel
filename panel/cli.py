@@ -533,6 +533,42 @@ def cmd_mirror(a):
     print('App mirrors:     ', ', '.join(s['apps_mirrors']) or '(none)')
 
 
+def cmd_nginx(a):
+    """The VortexPanel Nginx build and the operating system's nginx package (panel/nginx_guard.py)."""
+    need_root()
+    from panel import nginx_guard as ng
+    if not ng.vortex_build():
+        print('Nginx on this server is not the VortexPanel build; nothing to check.')
+        return
+    if a.action == 'repair':
+        r = ng.repair(log=print)
+        if not r['ok']:
+            die(r['error'])
+        print('Nothing needed repairing.' if not r['changed'] else 'Repaired.')
+    st = ng.status()
+    print(f"VortexPanel Nginx {st.get('version') or '?'} ({ng.VX_BIN})")
+    if st['sbin_ok']:
+        sbin = 'OK'
+    elif not st['sbin_target']:
+        sbin = 'missing'
+    elif st['sbin_target'] == '/usr/sbin/nginx':
+        sbin = 'another nginx binary (an operating system package), not the VortexPanel one'
+    else:
+        sbin = 'points to ' + st['sbin_target']
+    print(f"/usr/sbin/nginx:            {sbin}")
+    print(f"OS nginx packages:          {', '.join(st['os_packages'] + st.get('leftover_packages', [])) or 'none'}")
+    if st['family'] == 'deb':
+        print(f"vortexpanel-nginx marker:   {st['marker'] or 'not installed'}")
+    print(f"nginx -t (VortexPanel):     {'OK' if st['config_ok'] else 'FAILS'}")
+    for path, mod, binv in st['module_mismatches']:
+        print(f'  module {path} was built for nginx {mod}, the binary is {binv}')
+    if not st['config_ok']:
+        print(st['config_output'])
+    if not st['healthy']:
+        print('Run "vortexpanel nginx repair" to fix this.' if a.action != 'repair' else '')
+        sys.exit(1)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog='vortexpanel', description='Manage VortexPanel from the shell.')
     sp = p.add_subparsers(dest='command')
@@ -597,6 +633,10 @@ def main(argv=None):
     x.add_argument('url', nargs='?')
     x.add_argument('--apps', action='store_true', help='operate on App mirrors instead of software mirrors')
     x.set_defaults(fn=cmd_mirror)
+    x = sp.add_parser('nginx', help='VortexPanel Nginx: "status" checks, "repair" removes an OS nginx package '
+                                    'that came back next to it and relinks /usr/sbin/nginx')
+    x.add_argument('action', nargs='?', choices=['status', 'repair'], default='status')
+    x.set_defaults(fn=cmd_nginx)
     a = p.parse_args(argv)
     if not getattr(a, 'fn', None):
         a = p.parse_args(['info'])

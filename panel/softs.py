@@ -825,6 +825,11 @@ def install_zip(path, log=None, action='install', init=None, migrate=False):
     if man['target'] == 'linux' and man['arch'] not in (a, 'noarch'):
         raise SoftError(f'this package is for {man["arch"]}, this server is {a}')
     clash = replaced_packages(man)
+    if clash and man['app'] == 'nginx' and os.path.islink(_link_path(man)) and _IN_PANEL:
+        # the VortexPanel Nginx is installed and an OS nginx package came back next to it (the
+        # certbot nginx plugin depends on "nginx"): take it out again without the plugin
+        _nginx_guard_repair(log)
+        clash = replaced_packages(man)
     if clash and not migrate:
         raise SoftError(f'{man.get("name", man["app"])} is installed from the operating system packages '
                         f'({", ".join(clash[:4])}). Use Update in the App Store to move it over.')
@@ -953,6 +958,9 @@ def install_zip(path, log=None, action='install', init=None, migrate=False):
     _save_state(st)
     _prune(man['app'], st)
     _say(log, f'{man.get("name", man["app"])} {man["version"]} is installed and running.')
+    if man['app'] == 'nginx' and _IN_PANEL:
+        # apt now counts this build as the installed nginx (vortexpanel-nginx marker)
+        _nginx_guard_repair(log, restart=False)
     if man['app'] in ('php', 'openlitespeed', 'apache2') and _IN_PANEL:
         # a new PHP version (or web server) gets the PHP2Shell protection like the others
         try:
@@ -1194,6 +1202,17 @@ def _keep_drop(kept):
         shutil.rmtree(os.path.dirname(kept[0][1]), ignore_errors=True)
 
 
+def _nginx_guard_repair(log, restart=True):
+    """panel/nginx_guard.py: no OS nginx package next to the VortexPanel build."""
+    try:
+        from panel import nginx_guard
+        r = nginx_guard.repair(lambda m: _say(log, m), restart=restart)
+        if not r['ok'] and r['error']:
+            _say(log, 'Nginx check: ' + r['error'])
+    except Exception as e:  # noqa: BLE001 - the check never blocks an install by itself
+        _say(log, f'Nginx check skipped: {e}')
+
+
 def _restore(man, link, prev, init, log, removed_pkgs):
     if prev and os.path.isdir(prev):
         _switch(link, prev)
@@ -1401,6 +1420,12 @@ def uninstall(app, slot=None, log=None, init=None):
                     shutil.rmtree(p, ignore_errors=True)
             slots.pop(sl, None)
             _say(log, f'{app} {s["version"]} removed (configuration files are kept)')
+            if app == 'nginx' and _IN_PANEL:
+                try:
+                    from panel import nginx_guard
+                    nginx_guard.remove_marker(lambda m: _say(log, m))
+                except Exception as e:  # noqa: BLE001
+                    _say(log, f'vortexpanel-nginx marker package not removed: {e}')
         if not slots:
             st.pop(app, None)
             try:

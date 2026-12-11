@@ -38,6 +38,14 @@ python3 app.py
 
 Panel runs at `http://127.0.0.1:8888`. Admin password is printed on first run and saved to `admin_password.txt`.
 
+### Tests
+
+```bash
+python3 -m unittest discover -s tests -v      # with Flask installed, also the SSL flow tests
+```
+
+`tests/integration/` holds end-to-end tests that change a system (install and remove packages). Run them only on a disposable machine or container, as their header says.
+
 ---
 
 ## Code style

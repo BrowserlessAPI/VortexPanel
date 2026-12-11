@@ -8,6 +8,11 @@ except ImportError:
     import os_utils as _ou
 
 try:
+    from panel import nginx_guard as _ng
+except ImportError:
+    import nginx_guard as _ng
+
+try:
     from panel.routes.websites_core import (websites_bp, req, sh, get_nginx_dirs, reload_nginx, pkg_install,
         CF_CONFIG_FILE, is_valid_domain, nginx_server_blocks, _nginx_apply, SSL_BEGIN, SSL_END, SSL_REDIRECT_TAG,
         _find_site_config, apache_apply, apache_layout, get_os, apache_edit_site)
@@ -357,20 +362,48 @@ def _apache_inject_ssl(domain, cert_path, key_path):
     return apache_apply(fp, new)
 
 
+def _nginx_guard():
+    """On the VortexPanel Nginx build: make sure no operating system nginx package sits next to
+    it (it replaces /usr/sbin/nginx, and certbot's config test then ran a binary of another
+    version that refuses the ModSecurity module built for ours). Returns an error text or ''."""
+    if not _ng.vortex_build():
+        return ''
+    r = _ng.repair(log=None)
+    if r['ok']:
+        return ''
+    return '[VortexPanel] Nginx needs a repair before a certificate can be requested: ' + r['error'] + \
+        ' From the server\'s shell, `vortexpanel nginx repair` shows each step.'
+
+
+def _has_certbot_plugin(name):
+    return name in sh('certbot plugins 2>/dev/null')
+
+
 def _ensure_certbot(ws):
     plugin = {'apache': 'python3-certbot-apache', 'nginx': 'python3-certbot-nginx'}.get(ws, '')
     have_certbot = bool(sh('command -v certbot 2>/dev/null'))
-    have_plugin = (not plugin) or ('apache' in sh('certbot plugins 2>/dev/null') if ws == 'apache'
-                                   else 'nginx' in sh('certbot plugins 2>/dev/null'))
+    have_plugin = (not plugin) or _has_certbot_plugin('apache' if ws == 'apache' else 'nginx')
     if have_certbot and have_plugin:
         _enable_renewal()
         return
     pkgs = ('certbot ' + plugin).strip()
+    flags = ''
+    vortex_nginx = ws == 'nginx' and _ng.vortex_build()
     if get_os().get('family') == 'rhel':
         # epel-release exists only on Alma/Rocky/CentOS/CloudLinux; RHEL and
         # Oracle Linux need their own EPEL route (Fedora ships certbot itself)
         sh(_ou.ensure_epel_cmd(), t=300)
-    sh(pkg_install(pkgs) + ' 2>&1', t=300)
+        if vortex_nginx:
+            # the plugin must never bring the OS nginx back; when it cannot install without
+            # it, certificates are requested with the webroot method instead (_certbot_nginx_http)
+            flags = _ng.certbot_rpm_flags()
+    elif vortex_nginx and not _ng.marker_version():
+        # Debian/Ubuntu: the plugin depends on "nginx"; without the vortexpanel-nginx marker
+        # (which provides it) apt would install a second nginx. certbot alone, webroot method.
+        pkgs = 'certbot'
+    sh(pkg_install(pkgs, flags) + ' 2>&1', t=300)
+    if vortex_nginx:
+        _ng.repair(log=None)     # anything that came in anyway goes out again
     _enable_renewal()
 
 
@@ -404,6 +437,35 @@ def _d_args(domain):
     return f'-d {domain}' + (f' -d www.{domain}' if domain.count('.') == 1 else '')
 
 
+def _ok_out(out):
+    return 'Congratulations' in out or 'Certificate not yet due' in out or 'Successfully' in out
+
+
+def _certbot_nginx_http(domain, email):
+    """HTTP-01 for an nginx site: certbot's nginx plugin, or -- where the plugin is not
+    installed (the VortexPanel Nginx build on a system whose plugin package needs the OS nginx)
+    -- the webroot method with the panel's own HTTPS block. Returns (ok, output, method)."""
+    if _has_certbot_plugin('nginx'):
+        out = _run_out(f'certbot --nginx {_d_args(domain)} --non-interactive --agree-tos -m {email} 2>&1', t=120)
+        return _ok_out(out), out, 'http'
+    try:
+        from panel.routes.acme import http_preflight
+    except ImportError:
+        from acme import http_preflight
+    root, names, note = http_preflight(domain)
+    if not root:
+        return False, '[VortexPanel] ' + note, 'http-webroot'
+    d_args = ' '.join(f'-d {shlex.quote(n)}' for n in names)
+    out = _run_out(f'certbot certonly --webroot -w {shlex.quote(root)} {d_args} {_reload_hook("nginx")} '
+                   f'--non-interactive --agree-tos -m {email} 2>&1', t=180)
+    ok = _ok_out(out)
+    if ok and not _inject_ssl_block(domain, f'/etc/letsencrypt/live/{domain}/fullchain.pem',
+                                    f'/etc/letsencrypt/live/{domain}/privkey.pem'):
+        ok = False
+        out += '\n[VortexPanel] Cert issued but nginx config update/test failed.'
+    return ok, out + (('\n[VortexPanel]' + note) if note and ok else ''), 'http-webroot'
+
+
 def _issue_cert(domain, email):
     """Auto-detect HTTP-01 vs DNS-01 (Cloudflare) and issue cert. Returns (ok, output, method)."""
     if not is_valid_domain(domain):
@@ -421,6 +483,9 @@ def _issue_cert(domain, email):
                        'use the OpenLiteSpeed WebAdmin console (port 7080) or upload a certificate in the Config tab.'), 'unsupported'
     token, proxied = cf_check_proxied(domain)
     if ws == 'nginx':
+        err = _nginx_guard()
+        if err:
+            return False, err, 'none'
         _ensure_certbot('nginx')
     if ws == 'apache':
         _ensure_certbot('apache')
@@ -443,8 +508,7 @@ def _issue_cert(domain, email):
     if token and proxied:
         # DNS-01 via Cloudflare
         if not _ensure_dns_cloudflare_plugin():
-            out = _run_out(f'certbot --nginx {_d_args(domain)} --non-interactive --agree-tos -m {email} 2>&1', t=120)
-            ok = 'Congratulations' in out or 'Certificate not yet due' in out or 'Successfully' in out
+            ok, out, _m = _certbot_nginx_http(domain, email)
             return ok, out, 'http (dns-plugin install failed, fallback)'
 
         cred_path = _write_cf_credentials(domain, token)
@@ -464,9 +528,7 @@ def _issue_cert(domain, email):
         return ok, out, 'dns-cloudflare'
 
     # HTTP-01 (default / not proxied / no token)
-    out = _run_out(f'certbot --nginx {_d_args(domain)} --non-interactive --agree-tos -m {email} 2>&1', t=120)
-    ok = 'Congratulations' in out or 'Certificate not yet due' in out or 'Successfully' in out
-    return ok, out, 'http'
+    return _certbot_nginx_http(domain, email)
 
 
 def _validate_cert_pair(cert, key):

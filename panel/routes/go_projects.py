@@ -17,6 +17,13 @@ from flask import Blueprint, jsonify, request, session
 from panel.utils.authctx import authed as _vp_authed
 import subprocess, os, json, re, tempfile, shutil
 try:
+    from panel import nginx_guard as _ng
+except ImportError:
+    try:
+        import nginx_guard as _ng
+    except ImportError:
+        _ng = None
+try:
     from panel.routes import os_utils as _ou
 except Exception:
     try:
@@ -945,17 +952,24 @@ def _ssl_status(domain):
 
 def _pkg_install_certbot(ws):
     """RHEL-family (RHEL/CentOS/AlmaLinux/Rocky/Oracle Linux) don't ship certbot in base
-    repos — it requires EPEL. Fedora has it natively. Debian/Ubuntu have it natively too."""
+    repos — it requires EPEL. Fedora has it natively. Debian/Ubuntu have it natively too.
+    On the VortexPanel Nginx build the nginx plugin must never bring the OS nginx package
+    back (its /usr/sbin/nginx replaced the VortexPanel one): Debian/Ubuntu install it only
+    once the vortexpanel-nginx marker provides "nginx", dnf excludes the OS nginx."""
     plugin = {'nginx': 'python3-certbot-nginx', 'apache2': 'python3-certbot-apache'}.get(ws, '')
+    vortex_nginx = ws == 'nginx' and _ng is not None and _ng.vortex_build()
     if os_family() == 'debian':
+        if vortex_nginx and not _ng.marker_version():
+            plugin = ''
         return f'DEBIAN_FRONTEND=noninteractive apt-get install -y certbot {plugin} 2>/dev/null'
     # RHEL family: EPEL first (epel-release exists only on Alma/Rocky/CentOS/
     # CloudLinux; RHEL/Oracle need their own route -- os_utils.ensure_epel_cmd).
     # Fedora ships certbot itself.
     epel = _ou.ensure_epel_cmd() + '; ' if (_ou and not os.path.exists('/etc/fedora-release')) else ''
+    ex = (' ' + _ng.certbot_rpm_flags()) if vortex_nginx else ''
     return (
         f'{epel}'
-        f'dnf install -y certbot {plugin} 2>/dev/null || yum install -y certbot {plugin} 2>/dev/null'
+        f'dnf install -y{ex} certbot {plugin} 2>/dev/null || yum install -y{ex} certbot {plugin} 2>/dev/null'
     )
 
 def _wire_ols_ssl(pid, domain):
@@ -1012,6 +1026,14 @@ def project_ssl(pid):
     if ws not in ('nginx', 'apache2', 'openlitespeed'):
         return jsonify({'ok': False, 'error': 'No active webserver detected'})
 
+    if ws == 'nginx' and _ng is not None and _ng.vortex_build():
+        # an OS nginx package next to the VortexPanel build makes certbot test the config
+        # with a binary of another version (it refuses the ModSecurity module)
+        g = _ng.repair(log=None)
+        if not g['ok']:
+            return jsonify({'ok': False, 'error': 'Nginx needs a repair before a certificate can be requested: '
+                            + g['error'] + ' From the server\'s shell, `vortexpanel nginx repair` shows each step.'})
+
     plugin_ok = ws == 'openlitespeed' or \
         ('nginx' if ws == 'nginx' else 'apache') in sh('certbot plugins 2>/dev/null', timeout=60)[0]
     if not shutil.which('certbot') or not plugin_ok:
@@ -1027,6 +1049,12 @@ def project_ssl(pid):
 
     # sh() returns (stdout, stderr, rc); it used to be called with an unknown
     # t= keyword (TypeError -> HTTP 500 on every issue attempt).
+    if ws == 'nginx' and _ng is not None and _ng.vortex_build():
+        _ng.repair(log=None)        # anything the package install brought in goes out again
+    if ws == 'nginx' and 'nginx' not in sh('certbot plugins 2>/dev/null', timeout=60)[0]:
+        return jsonify({'ok': False, 'error': 'The certbot nginx plugin is not installed and cannot be installed '
+                        'on this system without replacing the VortexPanel Nginx build. Use Websites > SSL '
+                        'with a DNS provider (DNS-01) for this domain.'})
     if ws == 'nginx':
         out = sh(f'certbot --nginx {domain_args} --non-interactive --agree-tos -m {email} 2>&1', timeout=180)[0]
     elif ws == 'apache2':
