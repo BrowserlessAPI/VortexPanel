@@ -184,6 +184,8 @@ def _clone_job(app, jid, domain, new, src, dst, php, copy_db, src_db, new_db, sr
                 from panel.routes.websites_proxy import save_rewrite
                 from panel.utils.authctx import elevate
                 with app.test_request_context(json={'content': m.group(1)}), elevate():
+                    from flask import g
+                    g.vp_user = {'role': 'admin'}       # copying a website is an administrator's action
                     r = save_rewrite(new)
                 note('Copied URL rewrite rules')
         _run(['bash', '-c', 'nginx -t >/dev/null 2>&1 && (systemctl reload nginx || nginx -s reload)'], 60)

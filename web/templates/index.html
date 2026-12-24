@@ -479,6 +479,7 @@
             <button class="btn btn-ghost" @click="openMaintAll()" :style="vpCss(maintAll.enabled?'border-color:var(--yellow);color:var(--yellow)':'')">
               <span x-html="vpIcon('tool')"></span> <span x-text="maintAll.enabled?'Maintenance: ON':'Maintenance mode'"></span></button>
             <button class="btn btn-ghost" @click="openImportWizard()">Import Website</button>
+            <button class="btn btn-ghost" @click="ghShow()">Projects from GitHub</button>
             <button class="btn btn-primary" @click="openAddSite()">+ Add Site</button>
           </div>
         </div>
@@ -577,6 +578,7 @@
             <div class="tabs">
               <div class="tab" :class="{active:addTab==='create'}" @click="addTab='create'">Create Site</div>
               <div class="tab" :class="{active:addTab==='deploy'}" @click="addTab='deploy';loadDeployApps()">One-click Deploy</div>
+              <div class="tab" :class="{active:addTab==='github'}" @click="addTab='github'">From GitHub</div>
               <div class="tab" :class="{active:addTab==='batch'}" @click="addTab='batch'">Batch Create</div>
             </div>
             <template x-if="addTab==='create'">
@@ -668,6 +670,130 @@
               </div>
             </template>
 
+            <!-- From GitHub -->
+            <template x-if="addTab==='github'">
+              <div>
+                <div class="form-group">
+                  <label class="form-label" for="gh-url">Repository address</label>
+                  <div style="display:flex;gap:8px">
+                    <input id="gh-url" class="form-input" style="flex:1" x-model="gh.url" placeholder="https://github.com/owner/project" @keydown.enter="ghCheck()" :disabled="gh.checking">
+                    <button class="btn btn-primary" :disabled="gh.checking||!gh.url.trim()" @click="ghCheck()" x-text="gh.checking?'Checking...':'Check'"></button>
+                  </div>
+                  <div style="font-size:11px;color:var(--text-muted);margin-top:4px">PHP, Node.js, Python, Go, Docker and HTML projects. Nothing runs until you have seen the plan. Install only projects you trust.</div>
+                </div>
+                <div x-show="gh.error&&!gh.key" style="font-size:12px;color:var(--red);margin-bottom:10px" x-text="gh.error"></div>
+
+                <template x-if="gh.key">
+                  <div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:12px;font-size:12px;line-height:1.6">
+                    <div style="font-weight:700;font-size:13px">The repository is private, or the address is wrong</div>
+                    <div>For a private repository, add this read-only deploy key to it, then press Check again.</div>
+                    <textarea class="form-input" readonly rows="3" style="font-family:var(--font-mono);font-size:11px;margin:8px 0" x-text="gh.key" aria-label="Deploy key"></textarea>
+                    <button class="btn btn-ghost btn-sm" @click="copyText(gh.key)">Copy key</button>
+                    <a x-show="gh.keyUrl" class="btn btn-ghost btn-sm" :href="gh.keyUrl" target="_blank" rel="noopener">Open the deploy keys page on GitHub</a>
+                  </div>
+                </template>
+
+                <template x-if="gh.res&&!gh.res.options.length">
+                  <div style="font-size:12px;margin-bottom:10px">
+                    <div style="color:var(--yellow)" x-text="gh.res.folders.length?'Nothing that can be installed was found at the top of this repository. These folders can be installed on their own:':'This does not look like a website or web application. VortexPanel found no PHP, Node.js, Python, Go, Docker or HTML project in it.'"></div>
+                    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;max-height:150px;overflow:auto">
+                      <template x-for="f in gh.res.folders" :key="f.dir"><button class="btn btn-ghost btn-sm" @click="gh.folder=(gh.res.folder?gh.res.folder+'/':'')+f.dir;ghCheck(true)" x-text="f.dir+' ('+f.framework+')'"></button></template>
+                    </div>
+                  </div>
+                </template>
+
+                <template x-if="gh.res&&gh.res.options.length&&ghPlan()">
+                  <div>
+                    <div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:12px">
+                      <div style="font-weight:700;font-size:14px" x-text="ghPlan().framework"></div>
+                      <div style="font-size:11px;color:var(--text-muted)" x-text="'Branch '+gh.res.branch+(gh.res.folder?' · folder '+gh.res.folder:'')+' · '+gh.res.commit"></div>
+                      <template x-for="n in ghPlan().notes" :key="n"><div style="font-size:12px;margin-top:6px" x-text="n"></div></template>
+                      <template x-for="n in gh.res.warnings" :key="n"><div style="font-size:12px;margin-top:6px;color:var(--yellow)" x-text="n"></div></template>
+                      <template x-for="n in ghNeeds()" :key="n"><div style="font-size:12px;margin-top:6px;color:var(--red)" x-text="n"></div></template>
+                      <template x-if="(ghPlan().blocked||[]).length">
+                        <div style="font-size:12px;margin-top:8px;color:var(--red)"><b>This project cannot be installed safely</b>
+                          <template x-for="n in ghPlan().blocked" :key="n"><div x-text="n"></div></template></div>
+                      </template>
+                    </div>
+                    <div class="form-row form-row-2">
+                      <div class="form-group">
+                        <label class="form-label" for="gh-domain">Domain</label>
+                        <input id="gh-domain" class="form-input" x-model="gh.form.domain" placeholder="example.com">
+                      </div>
+                      <div class="form-group" x-show="gh.res.options.length>1">
+                        <label class="form-label" for="gh-opt">Install as</label>
+                        <select id="gh-opt" class="form-input" x-model.number="gh.option" @change="ghPick()">
+                          <template x-for="(o,i) in gh.res.options" :key="i"><option :value="i" x-text="o.framework+(i===0?' (recommended)':'')" :selected="i===gh.option"></option></template>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="form-row form-row-2">
+                      <div class="form-group" x-show="ghPlan().type==='php'">
+                        <label class="form-label" for="gh-php">PHP version</label>
+                        <select id="gh-php" class="form-input" x-model="gh.form.php"><template x-for="v in ghPlan().php_versions||[]" :key="v"><option :value="v" x-text="'PHP '+v" :selected="v===gh.form.php"></option></template></select>
+                      </div>
+                      <div class="form-group" x-show="ghPlan().type==='python'">
+                        <label class="form-label" for="gh-py">Python version</label>
+                        <select id="gh-py" class="form-input" x-model="gh.form.python"><template x-for="v in ghPlan().python_versions||[]" :key="v"><option :value="v" x-text="'Python '+v" :selected="v===gh.form.python"></option></template></select>
+                      </div>
+                      <div class="form-group" x-show="['php','node','python','go'].includes(ghPlan().type)">
+                        <label class="form-label" for="gh-db">Database</label>
+                        <select id="gh-db" class="form-input" x-model="gh.form.database">
+                          <option value="none">No database</option><option value="mysql">New MySQL / MariaDB database</option><option value="postgresql">New PostgreSQL database</option>
+                        </select>
+                      </div>
+                      <div class="form-group" x-show="ghPlan().type==='docker'&&(ghPlan().services||[]).length">
+                        <label class="form-label" for="gh-svc">Container with the website</label>
+                        <select id="gh-svc" class="form-input" x-model="gh.form.service"><template x-for="s in ghPlan().services||[]" :key="s.name"><option :value="s.name" x-text="s.name" :selected="s.name===gh.form.service"></option></template></select>
+                      </div>
+                      <div class="form-group" x-show="ghPlan().type==='docker'">
+                        <label class="form-label" for="gh-port">Port inside the container</label>
+                        <input id="gh-port" class="form-input" x-model="gh.form.port" inputmode="numeric">
+                      </div>
+                      <div class="form-group" x-show="(ghPlan().sql_files||[]).length&&gh.form.database==='mysql'&&!ghPlan().setup">
+                        <label class="form-label" for="gh-sql">Load into the database</label>
+                        <select id="gh-sql" class="form-input" x-model="gh.form.sql_file"><option value="">Nothing</option><template x-for="s in ghPlan().sql_files||[]" :key="s"><option :value="s" x-text="s" :selected="s===gh.form.sql_file"></option></template></select>
+                      </div>
+                    </div>
+                    <div x-show="['flarum','wordpress'].includes(ghPlan().setup)">
+                      <div class="form-group"><label class="form-label" for="gh-title">Site title</label><input id="gh-title" class="form-input" x-model="gh.form.title"></div>
+                      <div class="form-row form-row-2">
+                        <div class="form-group"><label class="form-label" for="gh-au">Admin user name</label><input id="gh-au" class="form-input" x-model="gh.form.admin_user"></div>
+                        <div class="form-group"><label class="form-label" for="gh-am">Admin email</label><input id="gh-am" class="form-input" x-model="gh.form.admin_email" placeholder="you@example.com"></div>
+                      </div>
+                    </div>
+                    <details style="margin-bottom:10px" x-show="gh.form.env.length||ghPlan().type!=='static'">
+                      <summary style="cursor:pointer;font-size:12px;font-weight:600" x-text="'Settings'+(gh.form.env.length?' ('+gh.form.env.length+' from '+(gh.res.env_file||'you')+')':'')"></summary>
+                      <div style="font-size:11px;color:var(--text-muted);margin:6px 0">Address, database and secret values you leave unchanged are filled in for you.</div>
+                      <div style="max-height:220px;overflow:auto">
+                        <template x-for="(r,i) in gh.form.env" :key="i">
+                          <div style="display:flex;gap:6px;margin-bottom:6px">
+                            <input class="form-input" style="flex:2;font-family:var(--font-mono);font-size:11px" x-model="r.key" aria-label="Setting name">
+                            <input class="form-input" style="flex:3;font-family:var(--font-mono);font-size:11px" x-model="r.value" aria-label="Setting value">
+                            <button class="btn btn-ghost btn-sm" @click="gh.form.env.splice(i,1)" aria-label="Remove setting">×</button>
+                          </div>
+                        </template>
+                      </div>
+                      <button class="btn btn-ghost btn-sm" @click="gh.form.env.push({key:'',value:'',secret:false})">Add setting</button>
+                    </details>
+                    <details style="margin-bottom:10px" x-show="ghPlan().type!=='docker'">
+                      <summary style="cursor:pointer;font-size:12px;font-weight:600">Commands and folders</summary>
+                      <div class="form-group" style="margin-top:8px"><label class="form-label" for="gh-ci">Install packages</label><input id="gh-ci" class="form-input" style="font-family:var(--font-mono);font-size:12px" x-model="gh.form.install"></div>
+                      <div class="form-group" x-show="ghPlan().type!=='php'"><label class="form-label" for="gh-cb">Build</label><input id="gh-cb" class="form-input" style="font-family:var(--font-mono);font-size:12px" x-model="gh.form.build"></div>
+                      <div class="form-group" x-show="['node','python','go'].includes(ghPlan().type)"><label class="form-label" for="gh-cs">Start ($PORT is the port to listen on)</label><input id="gh-cs" class="form-input" style="font-family:var(--font-mono);font-size:12px" x-model="gh.form.start"></div>
+                      <div class="form-group" x-show="['php','node','python'].includes(ghPlan().type)&&!ghPlan().setup"><label class="form-label" for="gh-cm">Update the database (after each update)</label><input id="gh-cm" class="form-input" style="font-family:var(--font-mono);font-size:12px" x-model="gh.form.migrate"></div>
+                      <div class="form-group" x-show="['php','static'].includes(ghPlan().type)"><label class="form-label" for="gh-dr">Website folder inside the project</label><input id="gh-dr" class="form-input" x-model="gh.form.docroot" placeholder="(top of the project)"></div>
+                      <div class="form-group" x-show="['node','static'].includes(ghPlan().type)&&ghPlan().install"><label class="form-label" for="gh-nv">Node.js version (empty = newest long-term version)</label><input id="gh-nv" class="form-input" x-model="gh.form.node"></div>
+                    </details>
+                    <div class="form-row form-row-2">
+                      <label class="form-check"><input type="checkbox" x-model="gh.form.ssl"><span>Request an SSL certificate</span></label>
+                      <div class="form-group" x-show="['node','python','go','docker'].includes(ghPlan().type)"><input class="form-input" x-model="gh.form.mem_limit" placeholder="Memory limit, e.g. 1G (optional)" aria-label="Memory limit"></div>
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </template>
+
             <template x-if="addTab==='batch'">
               <div>
                 <div class="form-group">
@@ -688,8 +814,100 @@
 
             <div class="modal-ft">
               <button class="btn btn-ghost" @click="showAdd=false">Cancel</button>
-              <button class="btn btn-primary" :disabled="!!(batchRunning)" @click="addTab==='deploy'?deployNow():(addTab==='batch'?createBatch():create())" x-text="addTab==='batch'?(batchRunning?'Creating...':'Create all'):'Confirm'"></button>
+              <button class="btn btn-primary" x-show="addTab==='github'" :disabled="!ghReady()" @click="ghInstall()">Install</button>
+              <button class="btn btn-primary" x-show="addTab!=='github'" :disabled="!!(batchRunning)" @click="addTab==='deploy'?deployNow():(addTab==='batch'?createBatch():create())" x-text="addTab==='batch'?(batchRunning?'Creating...':'Create all'):'Confirm'"></button>
             </div>
+          </div>
+        </div>
+
+        <!-- Projects installed from GitHub: progress and result -->
+        <div x-cloak class="modal-overlay" x-show="ghRun.show" style="z-index:210">
+          <div class="modal">
+            <div class="modal-hd"><div class="modal-title" x-text="ghRun.title+(ghRun.done?(ghRun.success?': done':': failed'):'...')"></div>
+              <button class="modal-close" x-show="ghRun.done" aria-label="Close" @click="ghRun.show=false">×</button></div>
+            <div class="terminal-out" id="gh-log" style="max-height:260px;min-height:140px;white-space:pre-wrap;overflow-wrap:anywhere">
+              <template x-for="(l,i) in ghRun.lines" :key="i"><div x-text="l" :style="vpCss(l.startsWith('FAILED')?'color:var(--red)':'')"></div></template>
+              <div x-show="!ghRun.done" style="color:var(--text-muted)">Working... you can leave this page, the work continues.</div>
+            </div>
+            <template x-if="ghRun.done&&ghRun.success&&ghRun.res.url">
+              <div style="border:1px solid var(--border);border-radius:10px;padding:12px 16px;margin-top:12px;font-size:13px">
+                <div class="mx-kv"><span>Site</span><a :href="ghRun.res.url" target="_blank" rel="noopener" x-text="ghRun.res.url"></a></div>
+                <div class="mx-kv" x-show="ghRun.res.admin_url"><span>Admin</span><a :href="ghRun.res.admin_url" target="_blank" rel="noopener" x-text="ghRun.res.admin_url"></a></div>
+                <div class="mx-kv" x-show="ghRun.res.admin_user"><span>User name</span><code x-text="ghRun.res.admin_user"></code></div>
+                <div class="mx-kv" x-show="ghRun.res.admin_pass"><span>Password</span><div><code x-text="ghRun.res.admin_pass"></code> <button class="btn btn-ghost btn-sm" @click="copyText(ghRun.res.admin_pass)">Copy</button></div></div>
+                <div class="mx-kv" x-show="ghRun.res.db_name"><span>Database</span><code x-text="ghRun.res.db_name+' / '+ghRun.res.db_user+' @ '+ghRun.res.db_host"></code></div>
+                <div class="mx-kv" x-show="ghRun.res.db_pass"><span>DB password</span><div><code x-text="ghRun.res.db_pass"></code> <button class="btn btn-ghost btn-sm" @click="copyText(ghRun.res.db_pass)">Copy</button></div></div>
+                <div class="mx-kv"><span>Folder</span><code x-text="ghRun.res.path"></code></div>
+                <div x-show="ghRun.res.admin_pass||ghRun.res.db_pass" style="font-size:11px;color:var(--text-muted);margin-top:6px">Shown once. Save the passwords now.</div>
+                <template x-for="n in ghRun.res.notes||[]" :key="n"><div style="font-size:12px;margin-top:4px" x-text="n"></div></template>
+                <div x-show="ghRun.res.ssl_note" style="font-size:11px;color:var(--yellow);margin-top:4px" x-text="ghRun.res.ssl_note"></div>
+              </div>
+            </template>
+            <div x-show="ghRun.done&&ghRun.res.warning" style="font-size:12px;color:var(--yellow);margin-top:10px" x-text="ghRun.res.warning"></div>
+            <div x-show="ghRun.done&&!ghRun.success" style="font-size:12px;color:var(--red);margin-top:10px" x-text="ghRun.error"></div>
+            <div class="modal-ft" x-show="ghRun.done">
+              <button class="btn btn-ghost" x-show="ghRun.install&&!ghRun.success" @click="ghRun.show=false;showAdd=true;addTab='github'">Change and try again</button>
+              <button class="btn btn-danger" x-show="(ghRun.res.changed||[]).length" @click="ghAct({id:ghRun.id,domain:ghRun.domain},'update',{overwrite:true})">Update anyway</button>
+              <button class="btn btn-primary" @click="ghRun.show=false">Done</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Projects installed from GitHub: list -->
+        <div x-cloak class="modal-overlay" x-show="ghList.show" @click.self="ghList.show=false">
+          <div class="modal" style="max-width:860px;width:96%">
+            <div class="modal-hd"><div class="modal-title">Projects from GitHub</div><button class="modal-close" aria-label="Close" @click="ghList.show=false">×</button></div>
+            <template x-for="a in ghList.apps" :key="a.id">
+              <div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:10px">
+                <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between">
+                  <div style="min-width:0">
+                    <a :href="a.address" target="_blank" rel="noopener" style="font-weight:700" x-text="a.domain"></a>
+                    <span class="badge" :class="a.status==='stopped'?'badge-red':'badge-green'" x-text="a.status==='stopped'?'Stopped':a.status==='running'?'Running':'Website'"></span>
+                    <div style="font-size:11px;color:var(--text-muted);overflow-wrap:anywhere" x-text="a.framework+' · '+a.url+' · '+a.branch+' · '+a.commit"></div>
+                    <div x-show="a.last&&!a.last.success" style="font-size:11px;color:var(--red)" x-text="a.last?'Last update failed: '+(a.last.error||''):''"></div>
+                  </div>
+                  <div style="display:flex;flex-wrap:wrap;gap:6px">
+                    <button class="btn btn-primary btn-sm" @click="ghAct(a,'update')">Update</button>
+                    <button class="btn btn-ghost btn-sm" x-show="a.status!=='website'" @click="ghCtl(a,a.status==='running'?'restart':'start')" x-text="a.status==='running'?'Restart':'Start'"></button>
+                    <button class="btn btn-ghost btn-sm" x-show="a.status==='running'" @click="ghCtl(a,'stop')">Stop</button>
+                    <button class="btn btn-ghost btn-sm" x-show="!['Flarum','WordPress','HTML'].includes(a.framework)" @click="ghOpen(a,'env')">Settings</button>
+                    <button class="btn btn-ghost btn-sm" x-show="a.status!=='website'" @click="ghOpen(a,'logs')">Logs</button>
+                    <button class="btn btn-ghost btn-sm" @click="ghOpen(a,'auto')">Auto-update</button>
+                    <button class="btn btn-danger btn-sm" @click="ghOpen(a,'del')">Delete</button>
+                  </div>
+                </div>
+                <template x-if="ghList.open===a.id+':logs'"><div class="terminal-out" style="max-height:280px;margin-top:10px;white-space:pre-wrap;overflow-wrap:anywhere" x-text="ghList.logs||'No output yet'"></div></template>
+                <template x-if="ghList.open===a.id+':env'">
+                  <div style="margin-top:10px">
+                    <div style="max-height:260px;overflow:auto"><template x-for="(r,i) in ghList.env" :key="i">
+                      <div style="display:flex;gap:6px;margin-bottom:6px">
+                        <input class="form-input" style="flex:2;font-family:var(--font-mono);font-size:11px" x-model="r.key" aria-label="Setting name">
+                        <input class="form-input" style="flex:3;font-family:var(--font-mono);font-size:11px" x-model="r.value" aria-label="Setting value">
+                        <button class="btn btn-ghost btn-sm" @click="ghList.env.splice(i,1)" aria-label="Remove setting">×</button>
+                      </div></template></div>
+                    <button class="btn btn-ghost btn-sm" @click="ghList.env.push({key:'',value:'',secret:false})">Add setting</button>
+                    <button class="btn btn-primary btn-sm" @click="ghSaveEnv(a)">Save and restart</button>
+                  </div>
+                </template>
+                <template x-if="ghList.open===a.id+':auto'">
+                  <div style="margin-top:10px;font-size:12px;line-height:1.6">
+                    <label class="form-check"><input type="checkbox" :checked="a.auto" @change="ghAuto(a,$event.target.checked)"><span>Update after every push to <b x-text="a.branch"></b></span></label>
+                    <div x-show="a.auto">In the repository, open Settings, Webhooks, Add webhook. Paste this address, choose content type application/json and save.
+                      <div style="display:flex;gap:6px;margin-top:6px"><input class="form-input" readonly :value="a.webhook_url" style="font-family:var(--font-mono);font-size:11px" aria-label="Webhook address"><button class="btn btn-ghost btn-sm" @click="copyText(a.webhook_url)">Copy</button></div>
+                      <div style="color:var(--text-muted);margin-top:4px">GitHub only delivers to an address with a trusted certificate. The address is secret: anyone who has it can start an update.</div>
+                    </div>
+                    <div style="color:var(--text-muted)">Before each update the project's database is saved. If the new version does not start, the previous one comes back. Data in Docker volumes is not saved.</div>
+                  </div>
+                </template>
+                <template x-if="ghList.open===a.id+':del'">
+                  <div style="margin-top:10px;font-size:12px">
+                    <label class="form-check"><input type="checkbox" x-model="ghList.delData"><span x-text="'Also delete the files'+(a.db_name?', the database '+a.db_name:'')+(a.type==='docker'?' and the Docker volumes':'')+' permanently'"></span></label>
+                    <button class="btn btn-danger btn-sm" style="margin-top:8px" @click="ghDelete(a)" x-text="ghList.delData?'Delete website, files and data':'Delete website, keep files'"></button>
+                  </div>
+                </template>
+              </div>
+            </template>
+            <div x-show="!ghList.apps.length" style="padding:24px;text-align:center;color:var(--text-muted)">No projects yet. Choose Add Site, From GitHub.</div>
           </div>
         </div>
 

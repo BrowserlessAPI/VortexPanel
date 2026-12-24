@@ -801,6 +801,7 @@ def _unpack(path, man, stage):
 
 
 PHP_ETC = '/etc/php'
+_PHP_HELPER_RE = re.compile(r'composer|jsonlint|php-[a-z0-9-]+')
 _CONF_LINK_RE = re.compile(r'(\d+)-([A-Za-z0-9_]+)\.ini')
 
 
@@ -880,13 +881,20 @@ def install_zip(path, log=None, action='install', init=None, migrate=False):
                         'On this system the installed packages stay in use.')
     if clash:
         extra = _apt_remove_extras(clash)
+        # the operating system's Composer pulls phpX.Y-cli in (one-click Laravel installed it
+        # that way): it and its PHP libraries go with it, the official Composer takes over
+        if extra and man['app'] == 'php' and all(_PHP_HELPER_RE.fullmatch(x) for x in extra):
+            _say(log, 'Also removed, because they belong to that PHP: ' + ', '.join(extra))
+            clash, extra = clash + extra, []
         if extra:
             raise SoftError('Removing the operating system packages would also remove: ' + ', '.join(extra[:10])
                             + '. Nothing was changed.')
     prefix = man['prefix']
     link = _link_path(man)
     prev = os.path.realpath(link) if os.path.islink(link) else ''
-    if prev == prefix:
+    # the version in use, with operating system packages installed on top of it: installing it
+    # again takes them over and puts the build's own commands and settings back
+    if prev == prefix and not clash:
         raise SoftError(f'{man["app"]} {man["version"]} is already the version in use')
     _say(log, f'Installing {man.get("name", man["app"])} {man["version"]} ({man["target"]}-{man["arch"]})')
 
@@ -993,6 +1001,12 @@ def install_zip(path, log=None, action='install', init=None, migrate=False):
     if aside:
         shutil.rmtree(aside, ignore_errors=True)
     _keep_drop(kept)
+    if 'composer' in removed_pkgs and not shutil.which('composer'):
+        try:
+            from panel.routes.websites_deploy import _composer
+            _composer(f'/usr/bin/php{man["track"]}', lambda m: _say(log, m))
+        except Exception as e:  # noqa: BLE001
+            _say(log, f'Composer: {e} -- install it from the App Store')
 
     st = state()
     slots = st.setdefault(man['app'], {})

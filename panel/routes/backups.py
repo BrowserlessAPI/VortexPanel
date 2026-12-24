@@ -669,6 +669,12 @@ def site_backup_schedule(domain):
     if err: return jsonify({'ok': False, 'error': err}), 400
     if s['databases'] is not None:
         existing = sb.db_map()
+        from panel.utils.authctx import is_admin
+        if not is_admin():
+            # a site manager may drop databases from the backup, never add someone else's
+            own = set(sb.site_databases(domain, sb.sites()[domain], existing=existing)[0])
+            if not set(s['databases']) <= own:
+                return jsonify({'ok': False, 'error': 'Only an administrator can add a database to the backup'}), 403
         missing = [n for n in s['databases'] if n not in existing]
         if missing:
             return jsonify({'ok': False, 'error': 'Database not found: ' + ', '.join(missing)}), 400

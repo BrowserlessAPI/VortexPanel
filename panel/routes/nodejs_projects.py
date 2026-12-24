@@ -176,6 +176,10 @@ def _nvm_fix_perms():
     (o+x only: no listing; the secrets in it are 0600 files)."""
     try:
         os.chmod(NVM_DIR, 0o755)
+        # versions installed while the panel runs with umask 0077 came out root-only
+        for d in [os.path.join(NVM_DIR, 'versions'), os.path.join(NVM_DIR, 'versions', 'node')] + glob.glob(os.path.join(NVM_DIR, 'versions', 'node', 'v*')):
+            if os.path.isdir(d) and (os.stat(d).st_mode & 0o005) != 0o005:
+                subprocess.run(['chmod', '-R', 'a+rX', d], capture_output=True, timeout=300)
         st = os.stat('/opt/vortexpanel').st_mode
         if not st & 0o001:
             os.chmod('/opt/vortexpanel', (st & 0o7777) | 0o001)
@@ -206,6 +210,17 @@ def _ensure_nvm():
             return False, 'Installing nvm failed: ' + (out or err)[-400:]
     _nvm_fix_perms()
     return True, ''
+
+
+def node_libs(node_bin):
+    """Official Node.js builds since 25 need libatomic, which minimal servers do not have."""
+    out, err, rc = sh(f'{shlex.quote(node_bin)} --version 2>&1', timeout=30)
+    if rc == 0 or 'libatomic' not in out + err:
+        return rc == 0
+    sh('if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=300 libatomic1 '
+       '|| { apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=300 libatomic1; }; '
+       'else dnf install -y libatomic || yum install -y libatomic; fi', timeout=600)
+    return sh(f'{shlex.quote(node_bin)} --version 2>&1', timeout=30)[2] == 0
 
 
 def _node_for_user(node_bin, user):

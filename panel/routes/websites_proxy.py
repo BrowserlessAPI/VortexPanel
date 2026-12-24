@@ -184,6 +184,84 @@ _REWRITE_TEMPLATES = {
 _TPL_DIR = '/opt/vortexpanel/rewrite_templates'
 
 
+# What a site manager may put into the web server's configuration. nginx reads it as root, so
+# only directives that decide how a request inside the website is answered are allowed.
+_SAFE_DIRECTIVES = {
+    'rewrite', 'return', 'set', 'break', 'try_files', 'error_page', 'index', 'expires', 'add_header',
+    'deny', 'allow', 'charset', 'default_type', 'etag', 'autoindex', 'log_not_found', 'rewrite_log', 'internal'}
+_SAFE_BLOCKS = {'location', 'if'}
+
+
+def _nginx_tokens(text):
+    """Split like nginx does: words, quoted words, ';', '{', '}'. ValueError when unclear."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in ' \t\r\n':
+            i += 1
+        elif c == '#':
+            while i < n and text[i] != '\n':
+                i += 1
+        elif c in ';{}':
+            out.append((c, ''))
+            i += 1
+        elif c in '"\'':
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == '\\' else 1
+            if j >= n:
+                raise ValueError('a quote is not closed')
+            if j + 1 < n and text[j + 1] not in ' \t\r\n;{)':
+                raise ValueError('unexpected text after a quote')
+            out.append(('w', text[i + 1:j]))
+            i = j + 1
+        else:
+            j, var = i, False       # var: the character before was a plain '$' ("${name}")
+            while j < n and text[j] not in ' \t\r\n;':
+                if text[j] == '{' and not var:
+                    break
+                var = text[j] == '$'
+                j += 2 if text[j] == '\\' else 1
+            if j > n:
+                raise ValueError('it ends with a backslash')
+            out.append(('w', text[i:j]))
+            i = j
+    return out
+
+
+def rewrite_error(text):
+    """'' when a site manager may save these rules, else what is wrong with them."""
+    if '#VP_' in text or '\0' in text or len(text) > 65536:
+        return 'The rules contain text that is reserved for the panel'
+    try:
+        toks = _nginx_tokens(text)
+    except ValueError as e:
+        return f'The rules could not be read: {e}'
+    depth, words = 0, []
+    for kind, val in toks:
+        if kind == 'w':
+            words.append(val)
+            continue
+        name = words[0] if words else ''
+        if kind == '}':
+            if words or depth == 0:
+                return 'The rules could not be read: ";" or "{" is missing'
+            depth -= 1
+            continue
+        if not name:
+            return 'The rules could not be read: a directive is missing'
+        if name not in (_SAFE_BLOCKS if kind == '{' else _SAFE_DIRECTIVES):
+            return f'"{name[:40]}" can only be used by an administrator'
+        if any('../' in w or '/..' in w for w in words):
+            return 'Rules cannot leave the folder of the website ("..")'
+        if kind == '{':
+            depth += 1
+        words = []
+    if words or depth:
+        return 'The rules could not be read: ";" or "}" is missing'
+    return ''
+
+
 @websites_bp.route('/api/websites/<domain>/rewrite', methods=['POST'])
 def save_rewrite(domain):
     if not req(): return jsonify({'ok':False}), 401
@@ -204,6 +282,13 @@ def save_rewrite(domain):
     rewrite_content  = str(d.get('content','')).strip()
     save_as_template = d.get('save_as_template', False)
     template_name    = str(d.get('template_name', '')).strip()
+    from panel.utils.authctx import is_admin
+    if not is_admin():
+        if save_as_template:
+            return jsonify({'ok':False,'error':'Only an administrator can save a template'}), 403
+        bad = rewrite_error(rewrite_content)
+        if bad:
+            return jsonify({'ok':False,'error':bad}), 400
     if save_as_template and template_name:
         if not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', template_name) or template_name.startswith('.'):
             return jsonify({'ok':False,'error':'Template name may contain letters, digits, ".", "_" and "-" only'}), 400

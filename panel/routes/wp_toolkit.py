@@ -7,6 +7,7 @@ from panel.utils.authctx import authed as _vp_authed
 from datetime import datetime
 from flask import Blueprint, jsonify, request, session
 from panel.utils.sqlident import grant_db
+from panel.utils import fsuser
 
 try:
     from panel.routes.os_utils import get_os, get_webserver_user, panel_cache
@@ -45,16 +46,18 @@ def _wp_guard():
     if dom is not None and not is_admin():
         body_ = request.get_json(silent=True) or {}
         own = os.path.realpath(_default_wp_path(dom)).rstrip('/')
-        for key in ('path', 'staging_path', 'live_path', 'dest_path', 'src_path'):
-            p = body_.get(key) if key in body_ else request.args.get(key)
-            if p and not (os.path.realpath(str(p)).rstrip('/') == own or os.path.realpath(str(p)).startswith(own + '/')):
-                return jsonify({'ok': False, 'error': 'You can only manage your own site', 'forbidden': True}), 403
+        # both places are checked: which one a route reads differs per route
+        for src in (body_ if isinstance(body_, dict) else {'path': '/'}, request.args):
+            for key in ('path', 'staging_path', 'live_path', 'dest_path', 'src_path'):
+                p = src.get(key)
+                if p and not (isinstance(p, str) and p.startswith('/')
+                              and (os.path.realpath(p).rstrip('/') == own or os.path.realpath(p).startswith(own + '/'))):
+                    return jsonify({'ok': False, 'error': 'You can only manage your own site', 'forbidden': True}), 403
     # every path a request names must be a real WordPress install (it is
     # used for rm -rf, rsync --delete, chown -R and wp-cli as root)
     if request.method in ('POST', 'PUT', 'DELETE') or request.args.get('path'):
         body = request.get_json(silent=True) or {}
-        for key in ('path', 'staging_path', 'live_path'):
-            p = body.get(key) if key in body else (request.args.get(key) if key == 'path' else None)
+        for p in [body.get(k) for k in ('path', 'staging_path', 'live_path')] + [request.args.get('path')]:
             if p:
                 err = _wp_path_error(str(p), require_wp=not (request.endpoint or '').endswith('install_wp'))
                 if err:
@@ -196,32 +199,101 @@ def _site_owner(path):
     return pw.pw_name
 
 
+_ADOPTED = {}      # {site folder: when its files were last checked}
+
+
+def _site_acct(path):
+    """The account WordPress of this site runs as: the owner of its folder, or the PHP user
+    when the folder still belongs to root. WP-CLI runs the site's own PHP code (plugins,
+    themes, wp-config.php), so it must never run as root."""
+    import pwd, time
+    path = os.path.realpath(path)
+    try:
+        uid = os.stat(path).st_uid
+    except OSError:
+        uid = 0
+    fresh = uid == 0
+    if fresh:
+        uid = pwd.getpwnam(_web_user()).pw_uid
+    acct = fsuser.account(uid)
+    if fresh or time.time() - _ADOPTED.get(path, 0) > 600:
+        # files an older panel left to root could not be updated by this account
+        fsuser.adopt(path, acct, recursive=True)
+        _ADOPTED[path] = time.time()
+    return acct
+
+
+def _as_site(path):
+    """Command prefix: run the rest as the site's account, with normal file permissions."""
+    a = _site_acct(path)
+    return (f"runuser -u {Q(a.name)} -- env HOME={Q(a.home)} WP_CLI_CACHE_DIR=/dev/null "
+            f"sh -c 'cd / && umask 022 && exec \"$@\"' sh")
+
+
 def _wpx(path):
-    """wp-cli prefix for a site: runs as the site's owner when it belongs to
-    a hosting account, otherwise as root with --allow-root (panel-owned sites,
-    owned by root or the web user)."""
-    owner = _site_owner(path)
-    if owner:
-        import pwd
-        home = pwd.getpwnam(owner).pw_dir
-        return f'runuser -u {Q(owner)} -- env HOME={Q(home)} {_wpc()} --path={Q(path)}'
-    return f'{_wpc()} --path={Q(path)} --allow-root'
+    """wp-cli prefix for a site, as the site's account (see _site_acct)."""
+    return f'{_as_site(path)} {_wpc()} --path={Q(path)}'
+
+
+def _wp_cron_file(domain, path):
+    """The site's file in /etc/cron.d. Older versions turned every letter of the domain into
+    '_', so two domains of the same length shared one file; this site's old one is removed."""
+    old = '/etc/cron.d/vortex-wp-' + '_' * len(domain)
+    try:
+        with open(old) as f:
+            mine = f'--path={Q(path)} ' in f.read()
+        if mine:
+            os.unlink(old)
+    except OSError:
+        pass
+    return '/etc/cron.d/vortex-wp-' + domain.replace('.', '_')
+
+
+def _wp_cron_line(path):
+    a = _site_acct(path)
+    return (f'*/5 * * * * {a.name} HOME={Q(a.home)} WP_CLI_CACHE_DIR=/dev/null {_wpc()} --path={Q(path)} '
+            f'cron event run --due-now >/dev/null 2>&1')
+
+
+def _set_system_cron(domain, path, on):
+    """WordPress' scheduled tasks from the system's cron (on) or from visits to the site."""
+    line = "define('DISABLE_WP_CRON', true);\n"
+    fp = _wp_cron_file(domain, path)
+    if os.path.exists(os.path.join(path, 'wp-config.php')):
+        off = re.compile(r"^[ \t]*define\s*\(\s*['\"]DISABLE_WP_CRON['\"][^\n]*\n", re.M)
+        _site_file(path, 'wp-config.php', lambda c: off.sub('', c).replace(
+            "/* That's all, stop editing!", (line if on else '') + "/* That's all, stop editing!", 1))
+    if on:
+        with open(fp, 'w') as f:
+            f.write(_wp_cron_line(path) + '\n')
+        os.chmod(fp, 0o644)
+    elif os.path.exists(fp):
+        os.unlink(fp)
+
+
+def _site_file(path, name, change=None, text=None):
+    """Change a file of the site with the site account's rights: a link in the site can not
+    make the panel read or write another file. change(old text) returns the new text."""
+    fp = os.path.join(path, name)
+    with fsuser.run_as(_site_acct(path)):
+        if change:
+            with open(fp, errors='surrogateescape') as f:
+                old = f.read()
+            text = change(old)
+            if text == old:
+                return
+        with open(fp, 'w', errors='surrogateescape') as f:
+            f.write(text)
 
 
 def _wp_tmpdir(path, prefix):
-    """Scratch folder for a wp-cli db export/import of the site at `path`.
-    wp-cli runs as a hosting account's own user for account sites, so the
-    folder must be theirs (the panel's backup folder is root-only)."""
+    """Scratch folder for a wp-cli db export/import of the site at `path`: wp-cli runs as the
+    site's account, so the folder must be theirs (the panel's backup folder is root's)."""
     import tempfile
-    owner = _site_owner(path)
-    if owner:
-        import pwd as _pwd
-        d = tempfile.mkdtemp(prefix=prefix)
-        pw = _pwd.getpwnam(owner)
-        os.chown(d, pw.pw_uid, pw.pw_gid)
-        return d
-    os.makedirs(WP_BACKUP_DIR, exist_ok=True)
-    return tempfile.mkdtemp(prefix=prefix, dir=WP_BACKUP_DIR)
+    a = _site_acct(path)
+    d = tempfile.mkdtemp(prefix=prefix)
+    os.chown(d, a.uid, a.gid)
+    return d
 
 
 _ZIP_RE = re.compile(r'^https://[A-Za-z0-9.-]+(:\d+)?/[A-Za-z0-9._~%/+-]{1,300}\.zip$')
@@ -233,17 +305,6 @@ def _valid_slug(name, allow_zip=False):
     name = str(name or '')
     return bool(_SLUG_RE.match(name) or (allow_zip and _ZIP_RE.match(name)))
 
-
-def _wp(path, cmd, t=60):
-    """Run a wp-cli command in the given path."""
-    web_user = _web_user()
-    # Try running as web user; fall back to --allow-root
-    if os.path.exists(WP_CLI):
-        out, err, rc = sh3(f'sudo -u {web_user} {_wpc()} --path={Q(path)} {cmd} 2>&1', t=t)
-        if rc != 0 and 'sudo' in err:
-            out, err, rc = sh3(f'{_wpx(path)} {cmd} 2>&1', t=t)
-        return out, err, rc
-    return '', 'wp-cli not installed', 1
 
 def _wp_installed():
     return os.path.exists(WP_CLI)
@@ -1498,9 +1559,8 @@ def install_wp():
             if block_xmlrpc: extras.append("define('XMLRPC_DISABLE', true);")
             if extras:
                 try:
-                    cfg = open(f'{path}/wp-config.php').read()
-                    cfg = cfg.replace("/* That's all, stop editing!", '\n'.join(extras) + "\n\n/* That's all, stop editing!")
-                    with open(f'{path}/wp-config.php', 'w') as f: f.write(cfg)
+                    _site_file(path, 'wp-config.php', lambda c: c.replace(
+                        "/* That's all, stop editing!", '\n'.join(extras) + "\n\n/* That's all, stop editing!"))
                 except Exception: pass
 
             step('Running WordPress installer...')
@@ -1515,7 +1575,6 @@ def install_wp():
             step('Setting file permissions...')
             # the PHP the site will really run on: an existing vhost keeps its own
             site_php = (_site_php_of(domain) if existing_vhost else None) or php_ver
-            web_user = _web_user(site_php, webserver)
             sh(f'find {Q(path)} -type d -exec chmod 755 {{}} + 2>/dev/null || true', t=600)
             sh(f'find {Q(path)} -type f -exec chmod 644 {{}} + 2>/dev/null || true', t=600)
             sh(f'chmod 600 {Q(path + "/wp-config.php")} 2>/dev/null || true')
@@ -1546,8 +1605,8 @@ def install_wp():
                     ssl_note = 'SSL certificate could not be issued (the domain must point to this server); the site uses http:// -- issue SSL later from Websites.'
 
             if system_cron:
-                cron_line = f'*/5 * * * * {web_user} {_wpx(path)} cron event run --due-now >/dev/null 2>&1'
-                cron_file = f'/etc/cron.d/vortex-wp-{re.sub(chr(46), "_", domain)}'
+                cron_line = _wp_cron_line(path)
+                cron_file = _wp_cron_file(domain, path)
                 try:
                     with open(cron_file, 'w') as f: f.write(cron_line + '\n')
                     os.chmod(cron_file, 0o644)
@@ -1875,18 +1934,16 @@ def security_fix(domain):
 
     out = ''
     if fix == 'fix_permissions':
-        sh(f'chmod 600 {Q(path + "/wp-config.php")}')
-        sh(f'find {Q(path)} -type d -exec chmod 755 {{}} \\;')
-        sh(f'find {Q(path)} -type f -exec chmod 644 {{}} \\;')
-        sh(f'chmod 600 {Q(path + "/wp-config.php")}')
+        asu = _as_site(path)
+        sh(f'{asu} find {Q(path)} -type d -exec chmod 755 {{}} +', t=600)
+        sh(f'{asu} find {Q(path)} -type f ! -path {Q(path + "/wp-config.php")} -exec chmod 644 {{}} +', t=600)
+        sh(f'{asu} chmod 600 {Q(path + "/wp-config.php")}')
         out = 'File permissions corrected'
 
     elif fix == 'disable_debug':
         if os.path.exists(f'{path}/wp-config.php'):
-            cfg = open(f'{path}/wp-config.php').read()
-            cfg = re.sub(r"define\s*\(\s*'WP_DEBUG'\s*,\s*true\s*\)", "define('WP_DEBUG', false)", cfg)
-            cfg = re.sub(r'define\s*\(\s*"WP_DEBUG"\s*,\s*true\s*\)', 'define("WP_DEBUG", false)', cfg)
-            with open(f'{path}/wp-config.php', 'w') as f: f.write(cfg)
+            _site_file(path, 'wp-config.php', lambda c: re.sub(
+                r"define\s*\(\s*(['\"])WP_DEBUG\1\s*,\s*true\s*\)", "define('WP_DEBUG', false)", c))
         out = 'WP_DEBUG disabled'
 
     elif fix == 'block_xmlrpc':
@@ -1914,15 +1971,7 @@ def security_fix(domain):
         out = 'XML-RPC blocked at web server level'
 
     elif fix == 'system_cron':
-        if os.path.exists(f'{path}/wp-config.php'):
-            cfg = open(f'{path}/wp-config.php').read()
-            if 'DISABLE_WP_CRON' not in cfg:
-                cfg = cfg.replace("/* That's all, stop editing!", "define('DISABLE_WP_CRON', true);\n/* That's all, stop editing!")
-                with open(f'{path}/wp-config.php', 'w') as f: f.write(cfg)
-        web_user = _web_user(_site_php_of(domain))
-        cron_line = f'*/5 * * * * {web_user} {_wpx(path)} cron event run --due-now >/dev/null 2>&1'
-        cron_file = f'/etc/cron.d/vortex-wp-{re.sub(chr(46), "_", domain)}'
-        with open(cron_file, 'w') as f: f.write(cron_line + '\n')
+        _set_system_cron(domain, path, True)
         out = 'System cron configured, wp-cron disabled'
 
     elif fix == 'update_core':
@@ -2000,26 +2049,26 @@ def save_settings(domain):
 
     if 'debug_mode' in d:
         if os.path.exists(f'{path}/wp-config.php'):
-            cfg = open(f'{path}/wp-config.php').read()
             new_val = 'true' if d['debug_mode'] else 'false'
-            if 'WP_DEBUG' in cfg:
-                cfg = re.sub(r"define\s*\(\s*['\"]WP_DEBUG['\"]\s*,\s*(?:true|false)\s*\)",
-                             f"define('WP_DEBUG', {new_val})", cfg)
-            else:
-                cfg = cfg.replace("/* That's all, stop editing!",
-                                  f"define('WP_DEBUG', {new_val});\n/* That's all, stop editing!")
-            with open(f'{path}/wp-config.php', 'w') as f: f.write(cfg)
+            _site_file(path, 'wp-config.php', lambda c: re.sub(
+                r"define\s*\(\s*['\"]WP_DEBUG['\"]\s*,\s*(?:true|false)\s*\)", f"define('WP_DEBUG', {new_val})", c)
+                if 'WP_DEBUG' in c else c.replace("/* That's all, stop editing!",
+                                                  f"define('WP_DEBUG', {new_val});\n/* That's all, stop editing!"))
             results.append('debug mode updated')
 
     if 'maintenance' in d:
         maint_file = os.path.join(path, '.maintenance')
         if d['maintenance']:
-            with open(maint_file, 'w') as f:
-                f.write("<?php $upgrading = time(); ?>")
+            _site_file(path, '.maintenance', text="<?php $upgrading = time(); ?>")
         else:
-            try: os.unlink(maint_file)
-            except: pass
+            try:
+                with fsuser.run_as(_site_acct(path)): os.unlink(maint_file)
+            except OSError: pass
         results.append('maintenance mode updated')
+
+    if 'system_cron' in d:
+        _set_system_cron(domain, path, bool(d['system_cron']))
+        results.append('system cron updated')
 
     if 'php_version' in d:
         # Same validated path as Websites -> PHP (nginx -t / configtest with
@@ -2116,7 +2165,11 @@ def restore_backup(domain, filename):
     # only members of the site folder (+ the dump) are restored
     if any(n.startswith('/') or '..' in n.split('/') for n in names):
         return jsonify({'ok': False, 'error': 'Backup contains unsafe paths'}), 400
-    _, err, rc = sh3(f'tar -xzf {Q(backup_path)} -C {Q(os.path.dirname(path))} {Q(base)} 2>&1', t=1800)
+    if not os.path.isdir(path):
+        os.makedirs(path, mode=0o755)
+    # unpacked by the site's own account, inside the site's folder
+    _, err, rc = sh3(f'{_as_site(path)} tar -xzf - -C {Q(path)} --strip-components=1 --no-same-owner '
+                     f'{Q(base)} 2>&1 < {Q(backup_path)}', t=1800)
     if rc != 0:
         return jsonify({'ok': False, 'error': err})
     db_msg = ''
@@ -2124,7 +2177,7 @@ def restore_backup(domain, filename):
         import tempfile
         tmpdir = _wp_tmpdir(path, 'vp-wprst-')
         try:
-            sh3(f'tar -xzf {Q(backup_path)} -C {Q(tmpdir)} vortex_db.sql 2>&1', t=600)
+            sh3(f'{_as_site(path)} tar -xzf - -C {Q(tmpdir)} vortex_db.sql 2>&1 < {Q(backup_path)}', t=600)
             o2, e2, rc2 = sh3(f'{_wpx(path)} db import {Q(os.path.join(tmpdir, "vortex_db.sql"))} 2>&1', t=1800)
             if rc2 != 0:
                 return jsonify({'ok': False, 'error': f'Files restored but the database import failed: {(o2 + e2)[-300:]}'})
@@ -2237,11 +2290,15 @@ def clone_site(domain):
         # dest_path must hit the new database, never the live one
         if clone_type == 'db' and not os.path.exists(f'{dest_path}/wp-config.php'):
             shutil.copy2(f'{src_path}/wp-config.php', f'{dest_path}/wp-config.php')
-        cfg = open(f'{dest_path}/wp-config.php').read()
-        cfg, cfg_ok = _set_wp_db_config(cfg, new_db, new_user, new_pass)
+        cfg_ok = False
+
+        def set_db(c):
+            nonlocal cfg_ok
+            new, cfg_ok = _set_wp_db_config(c, new_db, new_user, new_pass)
+            return new if cfg_ok else c
+        _site_file(dest_path, 'wp-config.php', set_db)
         if not cfg_ok:
             return undo('Could not rewrite the DB settings in the staging wp-config.php -- aborted before touching any database')
-        with open(f'{dest_path}/wp-config.php', 'w') as f: f.write(cfg)
 
         import tempfile
         tmpdir = _wp_tmpdir(src_path, 'vp-clone-')
@@ -2377,7 +2434,7 @@ def delete_site(domain):
         _delete_vhost(domain, webserver)
 
     # Remove system cron
-    cron_file = f'/etc/cron.d/vortex-wp-{re.sub(chr(46), "_", domain)}'
+    cron_file = _wp_cron_file(domain, path)
     try: os.unlink(cron_file)
     except: pass
 

@@ -1208,6 +1208,9 @@ function dashboardPage() {
 function websitesPage() {
   return {
     sites:[], phpVersions:[], showAdd:false, addTab:'create', webroot:'/www/wwwroot',
+    gh:{url:'',folder:'',draft:'',checking:false,error:'',key:'',keyFor:'',keyUrl:'',res:null,option:0,form:{domain:'',env:[]}},
+    ghRun:{show:false,id:'',domain:'',title:'',install:false,lines:[],done:false,success:false,error:'',res:{}},
+    ghList:{show:false,apps:[],open:'',logs:'',env:[],delData:false},
     // site name: a label in this list (the domain, folder and configuration do not change)
     nameModal:{show:false, domain:'', name:'', saving:false},
     openName(s) { this.nameModal = {show:true, domain:s.domain, name:s.name||'', saving:false}; },
@@ -1478,6 +1481,85 @@ function websitesPage() {
         }
       }
       setTimeout(()=>this.pollDeploy(),1500);
+    },
+    // ---- From GitHub ----
+    ghPlan(){ return this.gh.res&&this.gh.res.options[this.gh.option]||null; },
+    ghNeeds(){ const p=this.ghPlan(), db=this.gh.form.database; if(!p) return [];
+      return (p.needs||[]).filter(n=>!(db==='none'&&/MySQL|PostgreSQL/.test(n))); },
+    ghReady(){ const p=this.ghPlan(); return !!p&&!(p.blocked||[]).length&&!this.ghNeeds().length&&!!this.gh.form.domain.trim(); },
+    ghPick(){
+      const p=this.ghPlan(), old=this.gh.form; if(!p) return;
+      this.gh.form={domain:old.domain||'',ssl:old.ssl!==false,title:old.title||'',admin_user:old.admin_user||'admin',admin_email:old.admin_email||'',mem_limit:'',
+        php:p.php||'',python:p.python||'',node:p.node||'',database:p.database||'none',service:p.service||'',port:p.port||'',sql_file:p.sql_file||'',
+        install:p.install||'',build:p.build||'',start:p.start||'',migrate:p.migrate||'',docroot:p.docroot||'',env:JSON.parse(JSON.stringify(this.gh.res.env||[]))};
+    },
+    async ghCheck(sub){
+      const g=this.gh; if(g.checking||!g.url.trim()) return;
+      if(!sub) g.folder='';
+      Object.assign(g,{checking:true,error:'',res:null,option:0});
+      try{
+        const r=await post('/api/github/check',{url:g.url.trim(),folder:g.folder,draft:g.key&&g.keyFor===g.url.trim()?g.draft:''});
+        if(!r.ok){ g.error=r.error||'Check failed'; return; }
+        g.draft=r.draft; g.key=''; g.keyUrl='';
+        for(let i=0;i<600;i++){
+          await new Promise(s=>setTimeout(s,1000));
+          const c=await get('/api/github/check/'+g.draft);
+          if(c.running) continue;
+          if(c.need_key){ g.key=c.public_key; g.keyFor=g.url.trim(); g.keyUrl=c.key_url; }
+          else if(!c.success) g.error=c.error||'Check failed';
+          else { g.res=c; this.ghPick(); }
+          return;
+        }
+        g.error='The check took too long.';
+      } finally { g.checking=false; }
+    },
+    async ghInstall(){
+      const g=this.gh, d=g.form.domain.trim().toLowerCase();
+      const r=await post('/api/github/install',{...g.form,domain:d,draft:g.draft,option:g.option});
+      if(!r.ok){ toast(r.error||'Install failed','error'); return; }
+      this.showAdd=false; this.ghWatch(r.id,d,'Installing '+this.ghPlan().framework+' on '+d,true);
+    },
+    ghWatch(id,domain,title,install){
+      this.ghRun={show:true,id,domain,title,install:!!install,lines:[],done:false,success:false,error:'',res:{}};
+      this.ghPoll(this.ghRun);
+    },
+    async ghPoll(run){
+      if(this.ghRun.id!==run.id||this.ghRun.done) return;
+      const r=await get('/api/github/apps/'+run.id+'/job'), d=this.ghRun;
+      if(r.ok){
+        d.lines=r.lines||[];
+        this.$nextTick(()=>{ const e=document.getElementById('gh-log'); if(e) e.scrollTop=e.scrollHeight; });
+        if(r.done){ d.done=true; d.success=!!r.success; d.error=r.error||''; d.res=r;
+          if(d.install&&d.success) this.gh={url:'',folder:'',draft:'',checking:false,error:'',key:'',keyUrl:'',res:null,option:0,form:{domain:'',env:[]}};
+          await this.load(); if(this.ghList.show) await this.ghLoad(); return; }
+      }
+      setTimeout(()=>this.ghPoll(run),1500);
+    },
+    async ghLoad(){ const r=await get('/api/github/apps'); if(r.ok) this.ghList.apps=r.apps; else toast(r.error||'Could not load the projects','error'); },
+    async ghShow(){ this.ghList={show:true,apps:[],open:'',logs:'',env:[],delData:false}; await this.ghLoad(); },
+    async ghOpen(a,what){
+      const k=a.id+':'+what; if(this.ghList.open===k){ this.ghList.open=''; return; }
+      this.ghList.logs=''; this.ghList.env=[]; this.ghList.delData=false; this.ghList.open=k;
+      if(what==='logs'){ const r=await get('/api/github/apps/'+a.id+'/logs'); this.ghList.logs=r.ok?r.logs:(r.error||''); }
+      if(what==='env'){ const r=await get('/api/github/apps/'+a.id+'/env'); if(r.ok) this.ghList.env=r.env; }
+    },
+    async ghAct(a,act,body){
+      const r=await post('/api/github/apps/'+a.id+'/'+act,body||{});
+      if(!r.ok){ toast(r.error||'Failed','error'); return; }
+      this.ghWatch(a.id,a.domain,'Updating '+a.domain);
+    },
+    async ghCtl(a,act){ const r=await post('/api/github/apps/'+a.id+'/'+act,{}); toast(r.ok?'Done':(r.error||'Failed'),r.ok?'success':'error'); await this.ghLoad(); },
+    async ghAuto(a,on){ const r=await post('/api/github/apps/'+a.id+'/auto',{on}); if(r.ok) a.auto=r.auto; else toast(r.error||'Failed','error'); },
+    async ghSaveEnv(a){
+      const r=await put('/api/github/apps/'+a.id+'/env',{env:this.ghList.env});
+      if(!r.ok){ toast(r.error||'Failed','error'); return; }
+      this.ghWatch(a.id,a.domain,'Applying settings to '+a.domain);
+    },
+    async ghDelete(a){
+      const all=this.ghList.delData;
+      if(!confirm('Delete '+a.domain+'?\n\n'+(all?'The website, its files and its data are deleted. This cannot be undone.':'The website is removed. Its files and database are kept.'))) return;
+      const r=await del('/api/github/apps/'+a.id,{delete_data:all});
+      toast(r.ok?'Deleted':(r.error||'Delete failed'),r.ok?'success':'error'); this.ghList.open=''; await this.ghLoad(); await this.load();
     },
     closeDeploy(openWp) {
       this.deployRun={...this.deployRun,show:false,result:{}};

@@ -6,8 +6,8 @@ Only the latest release receives security fixes. Always run the most recent vers
 
 | Version | Supported |
 |---|---|
-| Latest (v3.1.x) | ✅ |
-| Older releases | ❌ |
+| Latest release | Yes |
+| Older releases | No |
 
 ## Reporting a vulnerability
 
@@ -33,5 +33,6 @@ You'll get a response within **72 hours**. Once a fix is released, you'll be cre
 
 - VortexPanel is designed to run as root (required for system management). Run it on a dedicated VPS, not shared hosting.
 - The panel listens on port 8888 by default — restrict access with your firewall (e.g. `ufw allow from YOUR-IP to any port 8888`)
-- HTTPS can be enabled by placing a reverse proxy (nginx) in front of Gunicorn
-- Admin credentials are stored as SHA-256 hashes in `credentials.json`
+- Turn on HTTPS for the panel in Settings > Panel SSL.
+- Passwords are stored as Argon2id hashes (bcrypt where Argon2 is not available).
+- Accounts with the Site manager role work only inside the websites assigned to them, with the file rights of the account that owns the website. Give the Administrator role only to people who may control the whole server.

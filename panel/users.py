@@ -195,6 +195,7 @@ _SITE_WEBSITE_DENY = (
     'nodejs',        # process manager commands run as root
     'proxy',         # reverse proxy to local services (SSRF)
     'waf',
+    'env',           # restarts the app with new variables, as the process manager's user
 )
 _SITE_GLOBAL_GET = (
     '/api/websites/php-versions', '/api/wp/php-versions', '/api/wp/wp-versions',
@@ -226,21 +227,85 @@ def site_roots(domains):
     return out
 
 
-def _paths_in(obj, out):
-    if isinstance(obj, str):
-        if obj.startswith('/'):
-            out.append(obj)
-    elif isinstance(obj, dict):
-        for v in obj.values():
-            _paths_in(v, out)
-    elif isinstance(obj, (list, tuple)):
-        for v in obj:
-            _paths_in(v, out)
+def norm_path(p):
+    """The one way the panel reads a path from a request. The permission check and the file
+    manager both use it, so they can never see two different paths."""
+    p = os.path.normpath('/' + (p or '/'))
+    if p.startswith('//'):
+        p = '/' + p.lstrip('/')
+    return p
 
 
-def _within(path, roots):
-    rp = os.path.realpath(path)
-    return any(rp == r or rp.startswith(r.rstrip('/') + '/') for r in roots)
+# File manager requests a site manager may make: where the paths are, and nothing else is
+# allowed. (methods, 'args' | 'body', {key: kind}); every key is required unless its kind ends
+# in '?'. 'path': the file itself. 'entry': the name in its folder (a link is not followed).
+# 'list': a list of entries.
+FILE_RULES = {
+    'list': ('GET', 'args', {'path': 'path'}),
+    'read': ('GET', 'args', {'path': 'path'}),
+    'search': ('GET', 'args', {'path': 'path'}),
+    'size': ('GET', 'args', {'path': 'path'}),
+    'properties': ('GET', 'args', {'path': 'path'}),
+    'history': ('GET', 'args', {'path': 'path'}),
+    'history/restore': ('POST', 'body', {'path': 'path'}),
+    'write': ('POST', 'body', {'path': 'path'}),
+    'mkdir': ('POST', 'body', {'path': 'path'}),
+    'upload': ('POST', 'body', {'path': 'path'}),
+    'chmod': ('POST', 'body', {'path': 'path'}),
+    'chown': ('POST', 'body', {'path': 'path'}),
+    'lint': ('POST', 'body', {'path': 'path'}),
+    'scan': ('POST', 'body', {'path': 'path'}),
+    'delete': ('POST', 'body', {'path': 'entry'}),
+    'rename': ('POST', 'body', {'src': 'entry', 'dst': 'path'}),
+    'move': ('POST', 'body', {'src': 'entry', 'dst': 'path'}),
+    'copy': ('POST', 'body', {'src': 'path', 'dst': 'path'}),
+    'compress': ('POST', 'body', {'paths': 'list', 'output': 'path'}),
+    'extract': ('POST', 'body', {'path': 'path', 'dest': 'path?'}),
+}
+# No path in the request: the file manager itself limits these to the user's websites.
+_FILE_OWN = (('GET', 'recycle'), ('POST', 'recycle/restore'), ('GET', 'owners'))
+_RECYCLE_ID = re.compile(r'recycle/\d+_[0-9a-f]{8}')
+
+
+def file_paths(method, path, args, body):
+    """(kind, real path) of every path in a file manager request, or a string that says why
+    the request is not allowed."""
+    name = path[len('/api/files/'):]
+    if method == 'HEAD':
+        method = 'GET'
+    if (method, name) in _FILE_OWN or (method == 'DELETE' and _RECYCLE_ID.fullmatch(name)):
+        return []
+    rule = FILE_RULES.get(name)
+    if not rule or rule[0] != method:
+        return 'Only an administrator can do this.'
+    src = args if rule[1] == 'args' else body
+    if not isinstance(src, dict):
+        return 'A path inside your website is required.'
+    out = []
+    for key, kind in rule[2].items():
+        val = src.get(key)
+        if kind.endswith('?'):
+            if not val:
+                continue
+            kind = kind[:-1]
+        vals = val if kind == 'list' else [val]
+        if not isinstance(vals, list) or not vals:
+            return 'A path inside your website is required.'
+        for v in vals:
+            if not isinstance(v, str) or not v.strip() or '\0' in v:
+                return 'A path inside your website is required.'
+            p = norm_path(v)
+            if kind == 'path':
+                out.append(('path', os.path.realpath(p)))
+            else:
+                out.append(('entry', os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p))))
+    return out
+
+
+def root_of(real, roots):
+    """The website folder a real path lies in (the innermost one), or None."""
+    hit = [r for r in roots if real == r or real.startswith(r.rstrip('/') + '/')]
+    return max(hit, key=len) if hit else None
 
 
 # API keys with the provisioning role (WHMCS and other billing systems) reach only
@@ -299,19 +364,17 @@ def is_allowed(role, sites, method, path, args=None, body=None):
                 return True, ''
             return False, 'This website is not assigned to your account.'
         if path.startswith('/api/files/'):
-            if path.endswith('/remote-download'):
-                return False, 'Only an administrator can download remote files.'
             roots = site_roots(sites)
             if not roots:
                 return False, 'No website is assigned to your account.'
-            found = []
-            _paths_in(args or {}, found)
-            _paths_in(body or {}, found)
-            if not found:
-                return False, 'A path inside your website is required.'
-            for p in found:
-                if not _within(p, roots):
+            found = file_paths(method, path, args, body)
+            if isinstance(found, str):
+                return False, found
+            for kind, p in found:
+                if not root_of(p, roots):
                     return False, 'You can only open files inside your websites.'
+                if kind == 'entry' and p in roots:
+                    return False, 'Only an administrator can move or delete the folder of a website.'
             return True, ''
         return False, 'Your account does not have access to this page.'
     return False, 'Unknown role.'

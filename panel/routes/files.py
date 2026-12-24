@@ -1,5 +1,8 @@
 from flask import Blueprint, jsonify, request, session
-from panel.utils.authctx import authed as _vp_authed
+from panel.utils.authctx import authed as _vp_authed, current_user
+from panel.utils import fsuser
+from panel.users import file_paths, norm_path, root_of, site_roots
+from functools import wraps
 import os, re, shutil, stat as _stat
 import subprocess, urllib.request, urllib.parse, threading, zipfile, gzip
 
@@ -17,9 +20,78 @@ def get_webroot():
 MAX_EDIT_SIZE = 1024*1024  # 1MB
 
 def safe_path(p):
-    p = os.path.normpath('/' + (p or '/'))
-    if p.startswith('//'): p = '/' + p.lstrip('/')
-    return p
+    return norm_path(p)
+
+
+# --- Site managers --------------------------------------------------------------
+# An administrator works server-wide as root. Everybody else works inside the websites
+# assigned to them, with the file rights of the account that owns the website.
+def _site_user():
+    """The current user when it is not an administrator, else None."""
+    u = current_user()
+    return u if u and u.get('role', 'admin') != 'admin' else None
+
+
+def _no(msg):
+    return jsonify({'ok': False, 'error': msg, 'forbidden': True}), 403
+
+
+def _site_account(root):
+    """The account a website's files belong to."""
+    uid = os.stat(root).st_uid
+    if uid == 0:
+        from panel.routes.websites_core import web_owner
+        uid = _pwd.getpwnam(web_owner()).pw_uid
+    return fsuser.account(uid)
+
+
+def _in_site(tree=False):
+    """For the file manager's routes: a site manager's request runs as the website's account.
+    Files there that belong to root (made by an administrator or an older panel) are given to
+    that account first; `tree`: folders with everything in them."""
+    def deco(fn):
+        @wraps(fn)
+        def run(*a, **k):
+            u = _site_user()
+            if not u:
+                return fn(*a, **k)
+            roots = site_roots(u.get('sites') or [])
+            body = request.form.to_dict() if request.path == '/api/files/upload' else request.get_json(silent=True)
+            found = file_paths(request.method, request.path, request.args.to_dict(), body)
+            if u.get('role') != 'site' or isinstance(found, str) or not found:
+                return _no(found if isinstance(found, str) and found else 'Your account does not have access to this page.')
+            accts = []
+            for kind, real in found:
+                root = root_of(real, roots)
+                if not root or (kind == 'entry' and real in roots):
+                    return _no('You can only open files inside your websites.')
+                try:
+                    acct = _site_account(root)
+                except (OSError, KeyError) as e:
+                    return _no(f'The account of this website could not be used: {e}')
+                accts.append(acct)
+                if root.count('/') >= 2:
+                    up = real
+                    while up != root and root_of(os.path.dirname(up), [root]):
+                        up = os.path.dirname(up)
+                        fsuser.adopt(up, acct)
+                    fsuser.adopt(real, acct, recursive=tree)
+            if len({x.uid for x in accts}) != 1:
+                return _no('These websites belong to different accounts. Download the files and upload them instead.')
+            with fsuser.run_as(accts[0]):
+                return fn(*a, **k)
+        return run
+    return deco
+
+
+def _public(path, was_there):
+    """A site manager's new file or folder is readable for the web server, like any upload."""
+    if fsuser.current() and not was_there:
+        try:
+            os.chmod(path, 0o755 if os.path.isdir(path) else 0o644, follow_symlinks=True)
+        except OSError:
+            pass
+
 
 # The file manager is deliberately server-wide (root), but a single misclick
 # must not be able to delete/move/chmod the OS itself.
@@ -46,6 +118,7 @@ def _err(e, code=500):
     return jsonify({'ok':False,'error':str(e)}), code
 
 @files_bp.route('/api/files/list')
+@_in_site()
 def list_files():
     if not req(): return jsonify({'ok':False}),401
     path = safe_path(request.args.get('path', get_webroot()))
@@ -83,6 +156,7 @@ def _looks_binary(path):
     return b'\x00' in chunk
 
 @files_bp.route('/api/files/read')
+@_in_site()
 def read_file():
     if not req(): return jsonify({'ok':False}),401
     path = safe_path(request.args.get('path',''))
@@ -99,6 +173,7 @@ def read_file():
     except Exception as e: return _err(e)
 
 @files_bp.route('/api/files/write', methods=['POST'])
+@_in_site()
 def write_file():
     if not req(): return jsonify({'ok':False}),401
     d = request.get_json() or {}
@@ -109,11 +184,14 @@ def write_file():
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         _history_save(path)
+        there = os.path.exists(path)
         with open(path,'w', encoding='utf-8', newline='') as f: f.write(content)
+        _public(path, there)
         return jsonify({'ok':True})
     except Exception as e: return _err(e)
 
 @files_bp.route('/api/files/delete', methods=['POST'])
+@_in_site(tree=True)
 def delete_file():
     if not req(): return jsonify({'ok':False}),401
     d = request.get_json() or {}
@@ -124,7 +202,7 @@ def delete_file():
     # RECYCLE_DAYS days unless the caller asks for a permanent delete.
     if not d.get('permanent') and _recycle_enabled():
         try:
-            entry = _recycle_put(path)
+            entry = _recycle_put_site(path) if fsuser.current() else _recycle_put(path)
             return jsonify({'ok':True, 'recycled':entry['id']})
         except Exception as e:
             return _err(f'Could not move it to the recycle bin ({e}); delete permanently instead')
@@ -138,11 +216,14 @@ def delete_file():
     except Exception as e: return _err(e)
 
 @files_bp.route('/api/files/mkdir', methods=['POST'])
+@_in_site()
 def make_dir():
     if not req(): return jsonify({'ok':False}),401
     path = safe_path((request.get_json() or {}).get('path',''))
     try:
+        there = os.path.exists(path)
         os.makedirs(path, exist_ok=True)
+        _public(path, there)
     except Exception as e: return _err(e)
     return jsonify({'ok':True})
 
@@ -155,12 +236,14 @@ def _move(src, dst):
     except Exception as e: return _err(e)
 
 @files_bp.route('/api/files/rename', methods=['POST'])
+@_in_site(tree=True)
 def rename_file():
     if not req(): return jsonify({'ok':False}),401
     d = request.get_json() or {}
     return _move(safe_path(d.get('src','')), safe_path(d.get('dst','')))
 
 @files_bp.route('/api/files/chmod', methods=['POST'])
+@_in_site()
 def chmod_file():
     if not req(): return jsonify({'ok':False}),401
     d = request.get_json() or {}
@@ -168,7 +251,8 @@ def chmod_file():
     raw = str(d.get('mode','755')).strip()
     try:
         mode = int(raw, 8)
-        if not 0 <= mode <= 0o7777: raise ValueError
+        # setuid, setgid and sticky are for administrators only
+        if not 0 <= mode <= (0o777 if _site_user() else 0o7777): raise ValueError
     except ValueError:
         return jsonify({'ok':False,'error':'Invalid mode - use octal like 755 or 0644'}),400
     if _is_protected(path): return _protected_resp(path)
@@ -178,6 +262,7 @@ def chmod_file():
     return jsonify({'ok':True})
 
 @files_bp.route('/api/files/upload', methods=['POST'])
+@_in_site()
 def upload_file():
     if not req(): return jsonify({'ok':False}),401
     path = safe_path(request.form.get('path','/tmp'))
@@ -189,11 +274,14 @@ def upload_file():
     if not os.path.isdir(path): return jsonify({'ok':False,'error':'Target directory does not exist'}),400
     dest = os.path.join(path, name)
     try:
+        there = os.path.exists(dest)
         f.save(dest)
+        _public(dest, there)
     except Exception as e: return _err(e)
     return jsonify({'ok':True,'path':dest})
 
 @files_bp.route('/api/files/copy', methods=['POST'])
+@_in_site(tree=True)
 def copy_file():
     if not req(): return jsonify({'ok':False}),401
     d = request.get_json() or {}
@@ -213,12 +301,14 @@ def copy_file():
     except Exception as e: return _err(e)
 
 @files_bp.route('/api/files/move', methods=['POST'])
+@_in_site(tree=True)
 def move_file():
     if not req(): return jsonify({'ok':False}),401
     d = request.get_json() or {}
     return _move(safe_path(d.get('src','')), safe_path(d.get('dst','')))
 
 @files_bp.route('/api/files/compress', methods=['POST'])
+@_in_site(tree=True)
 def compress_file():
     if not req(): return jsonify({'ok':False}),401
     d = request.get_json() or {}
@@ -233,8 +323,8 @@ def compress_file():
     try:
         if fmt == 'zip':
             if shutil.which('zip'):
-                r = subprocess.run(['zip', '-r', '-y', output, '--'] + names, cwd=parent,
-                                   capture_output=True, text=True, timeout=3600)
+                r = subprocess.run(['zip', '-r', '-y', output, '--'] + names, **fsuser.sub(
+                                   cwd=parent, capture_output=True, text=True, timeout=3600))
                 if r.returncode != 0: return jsonify({'ok':False,'error':(r.stderr or r.stdout)[:500]}),500
             else:
                 # zip is not installed on minimal images - use Python's zipfile
@@ -245,13 +335,13 @@ def compress_file():
                             for root, dirs, files in os.walk(full):
                                 for fn in files:
                                     fpath = os.path.join(root, fn)
-                                    if os.path.isfile(fpath):
+                                    if os.path.isfile(fpath) and not os.path.islink(fpath):
                                         zf.write(fpath, os.path.relpath(fpath, parent))
-                        elif os.path.isfile(full):
+                        elif os.path.isfile(full) and not os.path.islink(full):
                             zf.write(full, n)
         else:
-            r = subprocess.run(['tar', '-czf', output, '--'] + names, cwd=parent,
-                               capture_output=True, text=True, timeout=3600)
+            r = subprocess.run(['tar', '-czf', output, '--'] + names, **fsuser.sub(
+                               cwd=parent, capture_output=True, text=True, timeout=3600))
             if r.returncode != 0: return jsonify({'ok':False,'error':r.stderr[:500]}),500
         return jsonify({'ok':True,'output':output})
     except subprocess.TimeoutExpired: return jsonify({'ok':False,'error':'Compression timed out'}),500
@@ -268,7 +358,7 @@ def _zip_extract_py(src, dst):
 
 def _run(cmd, timeout=3600):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, **fsuser.sub(capture_output=True, text=True, timeout=timeout))
         return r.returncode, (r.stderr or r.stdout or '')
     except FileNotFoundError:
         return 127, f'{cmd[0]} is not installed'
@@ -276,6 +366,7 @@ def _run(cmd, timeout=3600):
         return 124, 'Timed out'
 
 @files_bp.route('/api/files/extract', methods=['POST'])
+@_in_site()
 def extract_file():
     if not req(): return jsonify({'ok':False}),401
     d   = request.get_json() or {}
@@ -325,6 +416,7 @@ def extract_file():
     except Exception as e: return _err(e)
 
 @files_bp.route('/api/files/search')
+@_in_site()
 def search_files():
     if not req(): return jsonify({'ok':False}),401
     path    = safe_path(request.args.get('path', get_webroot()))
@@ -339,14 +431,14 @@ def search_files():
     try:
         if in_file:
             out = subprocess.run(['grep', '-r', '-l', '-I', '-F', '-m', '1', '-e', keyword, '--', path],
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                 errors='replace', timeout=30).stdout
+                                 **fsuser.sub(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                              errors='replace', timeout=30)).stdout
             for line in out.strip().split('\n')[:50]:
                 if line.strip(): results.append({'path':line.strip(),'type':'file','name':os.path.basename(line.strip())})
         else:
             out = subprocess.run(['find', path, '-maxdepth', '6', '-iname', '*' + keyword + '*'],
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                 errors='replace', timeout=30).stdout
+                                 **fsuser.sub(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                              errors='replace', timeout=30)).stdout
             for line in out.strip().split('\n')[:100]:
                 if line.strip():
                     fp = line.strip()
@@ -359,13 +451,14 @@ def search_files():
 
 def _du(path):
     try:
-        out = subprocess.run(['du', '-sb', path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             text=True, timeout=120).stdout.strip()
+        out = subprocess.run(['du', '-sb', path], **fsuser.sub(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             text=True, timeout=120)).stdout.strip()
     except (subprocess.TimeoutExpired, OSError):
         return None
     return int(out.split()[0]) if out and out.split()[0].isdigit() else None
 
 @files_bp.route('/api/files/size')
+@_in_site()
 def calc_size():
     if not req(): return jsonify({'ok':False}),401
     path = safe_path(request.args.get('path',''))
@@ -434,6 +527,7 @@ def remote_download_status(jid):
     return jsonify({'ok':True, **st})
 
 @files_bp.route('/api/files/properties')
+@_in_site()
 def file_properties():
     if not req(): return jsonify({'ok':False}),401
     path = safe_path(request.args.get('path',''))
@@ -459,6 +553,7 @@ def file_properties():
     }})
 
 @files_bp.route('/api/files/lint', methods=['POST'])
+@_in_site()
 def lint_file():
     """Basic syntax check for PHP, Python, JSON"""
     if not req(): return jsonify({'ok':False}),401
@@ -479,7 +574,7 @@ def lint_file():
                     php_bin = None
             if not php_bin:
                 return jsonify({'ok':True,'errors':[],'clean':True,'skipped':'php-cli is not installed'})
-            r = subprocess.run([php_bin, '-l', path], capture_output=True, text=True, timeout=10)
+            r = subprocess.run([php_bin, '-l', path], **fsuser.sub(capture_output=True, text=True, timeout=10))
             if r.returncode != 0:
                 for line in (r.stdout + '\n' + r.stderr).split('\n'):
                     if 'error' in line.lower() or 'Parse' in line:
@@ -519,6 +614,7 @@ def _clamd_running():
     return False
 
 @files_bp.route('/api/files/scan', methods=['POST'])
+@_in_site()
 def scan_file():
     if not req(): return jsonify({'ok':False}), 401
     d = request.get_json() or {}
@@ -538,7 +634,7 @@ def scan_file():
         return jsonify({'ok':False,'error':'ClamAV is not installed'})
 
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        r = subprocess.run(cmd, **fsuser.sub(capture_output=True, text=True, timeout=1800))
         output = r.stdout + r.stderr
         # Parse results
         infected = []
@@ -621,6 +717,40 @@ def _recycle_put(path):
     return entry
 
 
+def _recycle_put_site(path):
+    """The recycle bin for a site manager. The bin belongs to root, so the move is done as
+    root, between two folders opened without following links."""
+    path = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    size, is_dir = _du_quick(path), os.path.isdir(path) and not os.path.islink(path)
+    with fsuser.as_root():
+        bin_ = os.path.realpath(_bin_for(path))
+        os.makedirs(bin_, mode=0o700, exist_ok=True)
+        os.chmod(bin_, 0o700)
+        rid = f'{int(_time.time())}_{_uuid.uuid4().hex[:8]}'
+        slot = os.path.join(bin_, rid)
+        os.makedirs(slot, mode=0o700)
+        try:
+            fsuser.rename(path, os.path.join(slot, 'item'))
+        except OSError:
+            os.rmdir(slot)
+            raise
+        entry = {'id': rid, 'path': path, 'name': os.path.basename(path), 'deleted': int(_time.time()),
+                 'type': 'dir' if is_dir else 'file', 'size': size, 'bin': bin_}
+        with open(os.path.join(slot, 'meta.json'), 'w') as f:
+            _json.dump(entry, f)
+    return entry
+
+
+def _recycle_mine(e):
+    """May the current user see and restore this entry? A site manager: only what was deleted
+    in a website assigned to them."""
+    u = _site_user()
+    if not u:
+        return True
+    p = str(e.get('path') or '')
+    return p.startswith('/') and root_of(os.path.realpath(os.path.dirname(p)), site_roots(u.get('sites') or [])) is not None
+
+
 def _recycle_list():
     out = []
     for b in _recycle_dirs():
@@ -659,13 +789,14 @@ def recycle_purge_old(days=None):
 def recycle_list():
     if not req(): return jsonify({'ok':False}),401
     st = _settings()
-    return jsonify({'ok':True, 'items':_recycle_list()[:1000], 'enabled':st.get('recycle', True),
+    return jsonify({'ok':True, 'items':[e for e in _recycle_list() if _recycle_mine(e)][:1000], 'enabled':st.get('recycle', True),
                     'days':int(st.get('recycle_days', RECYCLE_DAYS))})
 
 
 @files_bp.route('/api/files/recycle/settings', methods=['PUT'])
 def recycle_settings():
     if not req(): return jsonify({'ok':False}),401
+    if _site_user(): return _no('Only an administrator can do this.')
     d = request.get_json() or {}
     st = _settings()
     if 'enabled' in d: st['recycle'] = bool(d['enabled'])
@@ -681,13 +812,25 @@ def recycle_settings():
 def recycle_restore():
     if not req(): return jsonify({'ok':False}),401
     e = _recycle_find((request.get_json() or {}).get('id'))
-    if not e: return jsonify({'ok':False,'error':'Not found in the recycle bin'}),404
+    if not e or not _recycle_mine(e): return jsonify({'ok':False,'error':'Not found in the recycle bin'}),404
     dest = e['path']
+    site = _site_user()
+    if site: dest = os.path.join(os.path.realpath(os.path.dirname(dest)), os.path.basename(dest))
     if os.path.lexists(dest):
         base, ext = os.path.splitext(dest)
         dest = f'{base}.restored-{_time.strftime("%Y%m%d%H%M%S")}{ext}'
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    shutil.move(os.path.join(e['bin'], e['id'], 'item'), dest)
+    if site:
+        try:
+            acct = _site_account(root_of(os.path.dirname(dest), site_roots(site.get('sites') or [])))
+            with fsuser.run_as(acct):
+                os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
+            fsuser.rename(os.path.join(os.path.realpath(e['bin']), e['id'], 'item'), dest)
+            fsuser.adopt(dest, acct, recursive=True)
+        except (OSError, KeyError) as x:
+            return _err(f'Could not restore it ({x})')
+    else:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.move(os.path.join(e['bin'], e['id'], 'item'), dest)
     shutil.rmtree(os.path.join(e['bin'], e['id']), ignore_errors=True)
     return jsonify({'ok':True, 'path':dest})
 
@@ -696,12 +839,13 @@ def recycle_restore():
 def recycle_delete(rid):
     if not req(): return jsonify({'ok':False}),401
     if rid == 'all':
+        if _site_user(): return _no('Only an administrator can empty the recycle bin.')
         n = 0
         for e in _recycle_list():
             shutil.rmtree(os.path.join(e['bin'], e['id']), ignore_errors=True); n += 1
         return jsonify({'ok':True, 'removed':n})
     e = _recycle_find(rid)
-    if not e: return jsonify({'ok':False,'error':'Not found'}),404
+    if not e or not _recycle_mine(e): return jsonify({'ok':False,'error':'Not found'}),404
     shutil.rmtree(os.path.join(e['bin'], e['id']), ignore_errors=True)
     return jsonify({'ok':True})
 
@@ -711,18 +855,23 @@ def _hist_dir(path):
 
 
 def _history_save(path):
-    """Keep the previous content of a file before the editor overwrites it."""
+    """Keep the previous content of a file before the editor overwrites it. It is read with
+    the rights of the request and stored as root (the panel's data folder is root's)."""
     try:
         if not os.path.isfile(path) or os.path.getsize(path) > MAX_EDIT_SIZE:
             return
-        d = _hist_dir(path)
-        os.makedirs(d, mode=0o700, exist_ok=True)
-        with open(os.path.join(d, 'path'), 'w') as f: f.write(path)
-        name = _time.strftime('%Y%m%d-%H%M%S') + f'-{_uuid.uuid4().hex[:4]}'
-        shutil.copy2(path, os.path.join(d, name))
-        versions = sorted(v for v in os.listdir(d) if v != 'path')
-        for v in versions[:-HISTORY_KEEP]:
-            os.unlink(os.path.join(d, v))
+        with open(path, 'rb') as f: old = f.read(MAX_EDIT_SIZE + 1)
+        st = os.stat(path)
+        with fsuser.as_root():
+            d = _hist_dir(path)
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            with open(os.path.join(d, 'path'), 'w') as f: f.write(path)
+            v = os.path.join(d, _time.strftime('%Y%m%d-%H%M%S') + f'-{_uuid.uuid4().hex[:4]}')
+            with open(v, 'wb') as f: f.write(old)
+            os.utime(v, (st.st_atime, st.st_mtime))
+            versions = sorted(v for v in os.listdir(d) if v != 'path')
+            for v in versions[:-HISTORY_KEEP]:
+                os.unlink(os.path.join(d, v))
     except Exception:
         pass
 
@@ -747,16 +896,24 @@ def file_history():
 
 
 @files_bp.route('/api/files/history/restore', methods=['POST'])
+@_in_site()
 def file_history_restore():
     if not req(): return jsonify({'ok':False}),401
     d0 = request.get_json() or {}
     path = safe_path(d0.get('path',''))
     ver = str(d0.get('version') or '')
     src = os.path.join(_hist_dir(path), ver)
-    if not re.fullmatch(r'\d{8}-\d{6}-[0-9a-f]{4}', ver) or not os.path.exists(src):
-        return jsonify({'ok':False,'error':'No such version'}),404
+    with fsuser.as_root():
+        if not re.fullmatch(r'\d{8}-\d{6}-[0-9a-f]{4}', ver) or not os.path.exists(src):
+            return jsonify({'ok':False,'error':'No such version'}),404
+        with open(src, 'rb') as f: old = f.read()
     _history_save(path)
-    shutil.copyfile(src, path)
+    try:
+        there = os.path.exists(path)
+        with open(path, 'wb') as f: f.write(old)
+        _public(path, there)
+    except OSError as e:
+        return _err(e)
     return jsonify({'ok':True})
 
 
@@ -767,6 +924,19 @@ def chown_path():
     path = safe_path(d.get('path',''))
     if _is_protected(path): return _protected_resp(path)
     if not os.path.lexists(path): return jsonify({'ok':False,'error':'Not found'}),404
+    u = _site_user()
+    if u:
+        # a website's files can only be given (back) to the website's own account
+        real = os.path.realpath(path)
+        root = root_of(real, site_roots(u.get('sites') or []))
+        if not root: return _no('You can only open files inside your websites.')
+        try:
+            acct = _site_account(root)
+        except (OSError, KeyError) as e:
+            return _err(e)
+        if str(d.get('owner') or '') != acct.name or str(d.get('group') or acct.group) != acct.group:
+            return _no(f'Files of this website can only belong to {acct.name}:{acct.group}.')
+        return jsonify({'ok':True, 'changed':fsuser.adopt(real, acct, recursive=bool(d.get('recursive')), any_owner=True)})
     try:
         uid = _pwd.getpwnam(str(d.get('owner') or '')).pw_uid
         gid = _grp.getgrnam(str(d.get('group') or d.get('owner') or '')).gr_gid
@@ -787,6 +957,13 @@ def chown_path():
 @files_bp.route('/api/files/owners')
 def owner_choices():
     if not req(): return jsonify({'ok':False}),401
+    u = _site_user()
+    if u:
+        accts = []
+        for root in site_roots(u.get('sites') or []):
+            try: accts.append(_site_account(root))
+            except (OSError, KeyError): pass
+        return jsonify({'ok':True, 'users':sorted({a.name for a in accts}), 'groups':sorted({a.group for a in accts})})
     users = sorted({p.pw_name for p in _pwd.getpwall()
                     if p.pw_uid == 0 or p.pw_uid >= 1000 or p.pw_name in ('www-data', 'nginx', 'apache', 'nobody', 'www', 'lsadm', 'caddy')})
     groups = sorted({g.gr_name for g in _grp.getgrall()

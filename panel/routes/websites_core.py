@@ -89,7 +89,9 @@ def get_nginx_dirs():
     nginx_conf = next((p for p in nginx_conf_paths if os.path.exists(p)), '/etc/nginx/nginx.conf')
     if os.path.exists(nginx_conf):
         with open(nginx_conf) as f: nc = f.read()
-        if 'vortex' not in nc:
+        # the include itself, not just the word: with the WAF on the VortexPanel Nginx,
+        # nginx.conf has "load_module /usr/local/vortex/..." and the sites were never included
+        if not re.search(r'^\s*include\s+/etc/nginx/vortex/', nc, re.M):
             import subprocess as _sp
             _sp.run("sed -i 's|include /etc/nginx/conf.d/\\*.conf;|include /etc/nginx/conf.d/*.conf;\\n    include /etc/nginx/vortex/*.conf;|' " + nginx_conf, shell=True)
     return vortex_dir, vortex_dir
@@ -966,6 +968,8 @@ def create_site_core(domain, path=None, php='8.3'):
     webserver = _detect_webserver()
     if not webserver:
         return False, {'error': 'No web server is installed. Install Nginx, Apache2, OpenLiteSpeed, or Caddy from the App Store first.'}
+    if webserver == 'nginx':
+        get_nginx_dirs()          # makes sure nginx.conf includes the folder the vhost goes into
     if static and webserver == 'openlitespeed':
         # OpenLiteSpeed serves static files with or without its LSPHP handler;
         # its vhost always names one, so give it the default version.
@@ -1142,6 +1146,12 @@ def _cleanup_site_runtime(domain):
         if domain in botprot.load_state()['sites']:
             botprot.disable_site(domain, actor='website deleted', forget=True)
             removed.append('bot protection service and settings')
+    except Exception:
+        pass
+    try:
+        from panel.routes.github_install import on_site_deleted
+        if on_site_deleted(domain):
+            removed.append('project installed from GitHub (its service or containers)')
     except Exception:
         pass
     pm2_name = domain.replace('.', '_')

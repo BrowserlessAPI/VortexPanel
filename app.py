@@ -34,6 +34,7 @@ from panel.routes.websites_deploy import *  # noqa
 from panel.routes.websites_composer import *  # noqa
 from panel.routes.websites_clone import *  # noqa
 from panel.routes.websites_git import *  # noqa
+from panel.routes import github_install  # noqa: F401  (routes on websites_bp)
 from panel.routes.websites_integrity import *  # noqa
 from panel.routes.databases import databases_bp
 from panel.routes.files     import files_bp
@@ -480,9 +481,10 @@ def create_app():
             from panel.users import is_allowed
             body = None
             if p.startswith('/api/files/'):
-                body = dict(request.form) if request.form else (request.get_json(silent=True) or {})
+                # exactly what the file manager itself will read
+                body = request.form.to_dict() if p == '/api/files/upload' else request.get_json(silent=True)
             ok, why = is_allowed(u.get('role'), u.get('sites'), request.method, p,
-                                 dict(request.args), body)
+                                 request.args.to_dict(), body)
             if not ok:
                 return jsonify({'ok': False, 'error': why, 'forbidden': True}), 403
         return None

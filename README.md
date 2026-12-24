@@ -64,6 +64,7 @@ https://www.youtube.com/watch?v=U2KpCEN9qw0
 - **Maintenance mode for all websites** with one switch and an IP allow list
 - Reverse proxy, custom directives, PHP version per site, Composer integration
 - One-click WordPress/Laravel/Symfony deploy
+- **Install from GitHub** — paste a repository address: PHP, Node.js, Python, Go, Docker Compose and static projects become websites with database, SSL, updates and rollback
 - PHP webshell scanner integrated with the File Manager
 - **Per-site disk usage** (lazy-loaded, won't slow down servers with many/large sites)
 - **Site statistics** — page views, unique visitors, bots, top pages, referrers, browsers and status codes per site, from the access logs

@@ -839,6 +839,10 @@ def get_webroot():
     unparsed, as http://<server-ip>/<domain>/wp-config.php."""
     try:
         os.makedirs(WEBROOT, exist_ok=True)
+        for d in (WEBROOT, os.path.dirname(WEBROOT)):
+            m = os.stat(d).st_mode & 0o7777
+            if d != '/' and not m & 0o001:       # created under umask 0077: no web server could enter
+                os.chmod(d, m | 0o011)
         if not _WEBROOT_LABELLED[0]:
             # Once per process: restorecon -R over every site on every call
             # would make listing sites slow on big servers.

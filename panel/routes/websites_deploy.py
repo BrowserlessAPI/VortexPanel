@@ -8,6 +8,7 @@ login details once. WordPress uses the WP Toolkit installer (/api/wp/install).
 Runs as a background job (job_state 'deploy_<domain>'), with a step log the
 dialog shows while it works.
 """
+import hashlib
 import json
 import os
 import re
@@ -258,14 +259,15 @@ def _composer(php_bin, log):
     if shutil.which('composer'):
         return shutil.which('composer')
     log('Installing Composer...')
-    if shutil.which('apt-get'):
-        rc, out = _run(['apt-get', 'install', '-y', 'composer'], t=600)
-        if rc == 0 and shutil.which('composer'):
-            return shutil.which('composer')
+    # never the operating system's "composer" package: it depends on phpX.Y-cli, which replaces
+    # the php command of a VortexPanel PHP build and loads its own extension settings into it
     tmp = tempfile.mkdtemp(prefix='vp-composer-')
     try:
         try:
             data = _get('https://getcomposer.org/installer', timeout=60)
+            sig = _get('https://composer.github.io/installer.sig', timeout=60).decode().strip()
+            if hashlib.sha384(data).hexdigest() != sig:
+                raise RuntimeError('the installer does not match its published signature')
         except Exception as e:  # noqa: BLE001
             raise RuntimeError(f'downloading Composer failed: {e}')
         with open(os.path.join(tmp, 'installer.php'), 'wb') as f:
