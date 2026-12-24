@@ -770,6 +770,37 @@ if [ -z "$PUSER" ] || ! id "$PUSER" >/dev/null 2>&1; then
 fi
 }'''
 
+# VortexPanel PHP builds (/usr/local/vortex/php/X.Y): they carry the common extensions, so an
+# app installer turns on the ones it needs instead of installing phpX.Y-* packages from the
+# operating system. Those packages replaced the build's phpX.Y and php-fpmX.Y commands, loaded
+# their own extension settings into it and blocked its updates (seen on PHP 8.5).
+# VX_PHP X.Y: true when PHP X.Y is a VortexPanel build. VX_PHP_ON X.Y ext...: switches the
+# build's own modules on for PHP-FPM and the CLI (built-in ones need nothing) and restarts
+# PHP-FPM when it changed something.
+_VX_PHP_SH = r"""{
+VX_PHP() { [ -x "/usr/local/vortex/php/$1/sbin/php-fpm" ]; }
+VX_PHP_ON() {
+  _v=$1; shift; _on=""
+  _ext=$(ls -d /usr/local/vortex/php/$_v/lib/php/extensions/*/ 2>/dev/null | head -1)
+  for _m in "$@"; do
+    if [ -n "$_ext" ] && [ -e "$_ext$_m.so" ] && [ -e "/etc/php/$_v/mods-available/$_m.ini" ]; then
+      for _s in fpm cli; do
+        mkdir -p "/etc/php/$_v/$_s/conf.d"
+        ls "/etc/php/$_v/$_s/conf.d/"*-"$_m".ini >/dev/null 2>&1 \
+          || { ln -s "/etc/php/$_v/mods-available/$_m.ini" "/etc/php/$_v/$_s/conf.d/20-$_m.ini"; _on="$_on $_m"; }
+      done
+    elif ! "php$_v" -m 2>/dev/null | grep -qix "$_m"; then
+      echo "[VortexPanel] The VortexPanel PHP $_v build has no $_m extension"
+    fi
+  done
+  if [ -n "$_on" ]; then
+    echo "[VortexPanel] Switched on in PHP $_v:$(echo $_on | tr ' ' '\n' | sort -u | tr '\n' ' ')"
+    systemctl restart "php$_v-fpm" 2>/dev/null
+  fi
+  return 0
+}
+}"""
+
 # nginx.org packages run nginx as 'nginx' while Debian pools hand the FPM
 # socket to www-data (0660): let nginx's user connect to the pool behind $SOCK
 # ($POOLF from _PHP_SOCK_SH). RHEL pools grant access with listen.acl_users.
@@ -1774,7 +1805,11 @@ printf '<?php\n// VortexPanel: Adminer for MySQL/MariaDB, PostgreSQL and (with t
 # MongoDB driver (needs the PHP mongodb extension of the PHP-FPM that serves Adminer)
 PHPV=$(echo "$SOCK" | grep -oE '[0-9]\.[0-9]' | head -1)
 # Database drivers of the PHP-FPM that serves Adminer: MySQL/MariaDB, PostgreSQL
-if [ -n "$PHPV" ] && command -v apt-get >/dev/null 2>&1; then
+__VP_VX_PHP__
+if [ -n "$PHPV" ] && VX_PHP "$PHPV"; then
+  # VortexPanel PHP build: its own drivers are switched on; no phpX.Y-* packages on top of it
+  VX_PHP_ON "$PHPV" mysqli pdo_mysql pgsql pdo_pgsql pdo_sqlite
+elif [ -n "$PHPV" ] && command -v apt-get >/dev/null 2>&1; then
   NEED=""
   php$PHPV -m 2>/dev/null | grep -qi '^pdo_pgsql$\|^pgsql$' || NEED="$NEED php$PHPV-pgsql"
   php$PHPV -m 2>/dev/null | grep -qi '^mysqli$' || NEED="$NEED php$PHPV-mysql"
@@ -1786,7 +1821,9 @@ if [ -n "$PHPV" ] && command -v apt-get >/dev/null 2>&1; then
     systemctl restart php$PHPV-fpm 2>/dev/null
   fi
 fi
-if [ -n "$PHPV" ] && ! php$PHPV -m 2>/dev/null | grep -qi '^mongodb$'; then
+if [ -n "$PHPV" ] && VX_PHP "$PHPV"; then
+  :   # VortexPanel PHP build: no phpX.Y-mongodb package on top of it (the message below says what is missing)
+elif [ -n "$PHPV" ] && ! php$PHPV -m 2>/dev/null | grep -qi '^mongodb$'; then
   if command -v apt-get >/dev/null 2>&1; then { DEBIAN_FRONTEND=noninteractive apt-get install -y php$PHPV-mongodb >/dev/null 2>&1 || { apt-get update -qq >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y php$PHPV-mongodb >/dev/null 2>&1; }; } && systemctl restart php$PHPV-fpm; fi
 fi
 if curl -fsSL --max-time 60 -o $T/mongo.php "$MONGO_URL" \
@@ -2370,7 +2407,19 @@ apt-get install -y redis-server && systemctl enable redis-server && systemctl st
                 'sha256':'46919c70c85609b57038903c4ecc4e1d7fa4e14c535fe5b14192d778dcd4a1ee'}}},
         ],
         'install_tpl':r'''OS_FAMILY=$(. /etc/os-release 2>/dev/null && echo "$ID $ID_LIKE" || echo debian)
-if echo "$OS_FAMILY" | grep -qiE "debian|ubuntu"; then
+__VP_VX_PHP__
+PV=""; VN=""
+for v in 8.4 8.3 8.5 8.2 8.1 8.6; do
+  if VX_PHP $v; then PV=$v; break; fi
+done
+if [ -n "$PV" ]; then
+  # VortexPanel PHP build: it has Roundcube's extensions; no operating system PHP packages
+  # go on top of it
+  echo "[VortexPanel] Using the VortexPanel PHP $PV build"
+  command -v wget >/dev/null 2>&1 || apt-get install -y wget || dnf install -y wget || exit 1
+  VX_PHP_ON $PV pdo_sqlite mysqli pdo_mysql mbstring intl dom xml zip gd curl fileinfo imagick
+  systemctl is-active --quiet php$PV-fpm || systemctl enable --now php$PV-fpm
+elif echo "$OS_FAMILY" | grep -qiE "debian|ubuntu"; then
   export DEBIAN_FRONTEND=noninteractive
   # Use PHP-FPM, never the "php" metapackage: on Debian/Ubuntu "php" pulls in
   # libapache2-mod-php AND apache2, which then fights nginx for port 80.
@@ -2415,7 +2464,8 @@ rm -f /opt/vortexpanel/data/tmp/roundcube.tar.gz
 # The site points at a PHP-FPM socket that really exists (Debian, Remi SCL or
 # RHEL system PHP); the app is owned by that pool's user (it writes temp/ and
 # logs/; the old code chowned to apache/www-data whatever the pool ran as).
-PHP_PREF="8.4 8.3 8.5 8.2 8.1"
+# The PHP chosen above comes first (a VortexPanel build or the one the packages went to).
+PHP_PREF="${PV:-8.4 8.3 8.5 8.2 8.1}"
 __VP_PHP_SOCK__
 # Ready to use straight after install: its own SQLite database (no MySQL set-up), a unique
 # encryption key and this server's mail server (IMAP 143, SMTP 587 with STARTTLS, both on
@@ -2779,6 +2829,7 @@ _VP_SNIPPETS = {
                      selinux_label_cmd('/var/www/roundcube/logs', writable=True) + '; ' +
                      selinux_label_cmd('/var/www/roundcube/db', writable=True),
     '__VP_PHP_SOCK__': _PHP_SOCK_SH,
+    '__VP_VX_PHP__': _VX_PHP_SH,
     '__VP_PUREDB__': _PUREDB_SH,
     '__VP_NGINX_POOL__': _NGINX_POOL_SH,
     '__VP_F2B_BANACTION__': _F2B_BANACTION_SH,
@@ -3642,7 +3693,9 @@ def update_module(mod_id):
         def run_updates(log):
             last = {}
             for u in ups:
-                last = sv.update(mod_id, u['slot'], log)
+                # started by the admin: OS packages of the same track installed on top of the
+                # build are taken over (automatic updates never do this)
+                last = sv.update(mod_id, u['slot'], log, migrate=True)
             return last
         title = f'Updating {mod["name"]} ' + ', '.join(f'{u["from"]} -> {u["to"]}' for u in ups)
         return jsonify({'ok': True, 'job_id': _softs_job(mod, title, run_updates), 'action': 'update'})

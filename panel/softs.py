@@ -800,6 +800,50 @@ def _unpack(path, man, stage):
     return files
 
 
+PHP_ETC = '/etc/php'
+_CONF_LINK_RE = re.compile(r'(\d+)-([A-Za-z0-9_]+)\.ini')
+
+
+def _php_conf_links(track, etc=None):
+    """Extensions switched on for PHP <track>: {sapi: {conf.d file name: module}}."""
+    etc = etc or PHP_ETC
+    out = {}
+    for sapi in ('fpm', 'cli'):
+        try:
+            names = os.listdir(os.path.join(etc, track, sapi, 'conf.d'))
+        except OSError:
+            names = []
+        out[sapi] = {n: m.group(2) for n in names for m in [_CONF_LINK_RE.fullmatch(n)] if m}
+    return out
+
+
+def _php_conf_restore(track, before, prefix, log=None, etc=None):
+    """After a switch from the OS packages: switch back on the extensions that were on before
+    and that this build has as a separate module (built-in ones need no link; a module the
+    build does not have stays off). Returns the modules switched on again."""
+    etc = etc or PHP_ETC
+    ext = sorted(glob.glob(os.path.join(prefix, 'lib', 'php', 'extensions', '*', '')))
+    ext = ext[0] if ext else ''
+    back = set()
+    for sapi, files in (before or {}).items():
+        d = os.path.join(etc, track, sapi, 'conf.d')
+        try:
+            now = os.listdir(d)
+        except OSError:
+            continue
+        for name, mod in sorted(files.items()):
+            if any((m := _CONF_LINK_RE.fullmatch(n)) and m.group(2) == mod for n in now):
+                continue
+            avail = os.path.join(etc, track, 'mods-available', f'{mod}.ini')
+            if ext and os.path.exists(os.path.join(ext, f'{mod}.so')) and os.path.exists(avail):
+                os.symlink(avail, os.path.join(d, name))
+                now.append(name)
+                back.add(mod)
+    if back:
+        _say(log, 'Switched on again (the package removal had switched them off): ' + ', '.join(sorted(back)))
+    return sorted(back)
+
+
 def _apt_remove_extras(pkgs):
     """Packages apt would remove besides pkgs (dependents, e.g. a metapackage or phpMyAdmin)."""
     r = subprocess.run(['apt-get', '-s', 'remove'] + pkgs, capture_output=True, text=True,
@@ -863,6 +907,7 @@ def install_zip(path, log=None, action='install', init=None, migrate=False):
 
     removed_pkgs = []
     kept = []
+    php_on = None
     env = _script_env(man, prefix, link, prev, action if not migrate else 'migrate', init)
     # precheck.sh: conditions this version needs, checked while nothing on the system has
     # changed yet (e.g. Apache: PHP-FPM must exist before mod_php can be replaced)
@@ -890,6 +935,9 @@ def install_zip(path, log=None, action='install', init=None, migrate=False):
             # files the OS package's removal scripts could delete or reset (e.g. OpenLiteSpeed's
             # /usr/local/lsws/conf): copied first, put back exactly after the removal
             kept = _keep_copy(man, log)
+            # the PHP packages' removal scripts switch their extensions off (phpdismod), which
+            # also takes away conf.d links of the same names that this build uses
+            php_on = _php_conf_links(man['track']) if man['app'] == 'php' else None
             _say(log, 'Stopping and removing the operating system packages (configuration files are kept): ' + ', '.join(clash))
             if man.get('service'):
                 subprocess.run(['systemctl', 'stop', man['service']], capture_output=True, timeout=120)
@@ -903,6 +951,8 @@ def install_zip(path, log=None, action='install', init=None, migrate=False):
                 raise SoftError('could not put back ' + ', '.join(bad) + ' after removing the packages')
         if _script(prefix, 'install.sh', env, log) != 0:
             raise SoftError('install.sh failed')
+        if clash and man['app'] == 'php' and php_on:
+            _php_conf_restore(man['track'], php_on, prefix, log)
         # data safety (databases): stop the running version and copy its data before
         # the new version can upgrade it; postfail.sh puts the copy back on failure
         if prev and _script(prefix, 'preupdate.sh', env, log) != 0:
@@ -1334,7 +1384,12 @@ def install(app, version, log=None, action='install', migrate=False):
         return man
 
 
-def update(app, slot=None, log=None):
+def update(app, slot=None, log=None, migrate=False):
+    """migrate=True only for an update the admin starts in the App Store: operating system
+    packages of the same track installed later on top of the build (e.g. php8.5-* pulled in by
+    an apt install) are then taken over like the switch (removed with their configuration kept,
+    the old setup back if the new version fails). Automatic updates never remove packages; they
+    stop at the clash check and report it."""
     slots = installed(app)
     if not slots:
         raise SoftError(f'{app} is not installed from a VortexPanel build')
@@ -1345,7 +1400,7 @@ def update(app, slot=None, log=None):
     new = tracks(app, refresh(log=log)).get(s['track'])
     if not new or vt(new['version']) <= vt(s['version']):
         raise SoftError(f'{app} {s["version"]} is already the newest version on its track')
-    return install(app, new['version'], log, action='update')
+    return install(app, new['version'], log, action='update', migrate=migrate)
 
 
 def rollback(app, slot=None, log=None, init=None):

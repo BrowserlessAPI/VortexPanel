@@ -62,12 +62,53 @@ def changelog_for(recipe, item):
     except Exception as e:  # noqa: BLE001
         C.log(f'changelog {url}: {e}')
         return ''
-    text = re.sub(r'<script.*?</script>|<style.*?</style>', ' ', text, flags=re.S | re.I)
-    text = re.sub(r'<[^>]+>', ' ', text)
-    text = re.sub(r'[ \t]+', ' ', text)
+    sec = version_section(text, item['version'])
+    if sec is not None:
+        return _plain(sec)[:12000]
+    text = _plain(text)
     # keep the part about this version when the page covers many
     i = text.find(item['version'])
     return text[max(0, i - 200): i + 12000] if i >= 0 else text[:12000]
+
+
+def _plain(html):
+    text = re.sub(r'<script.*?</script>|<style.*?</style>', ' ', html, flags=re.S | re.I)
+    text = re.sub(r'<[^>]+>', ' ', text)
+    return re.sub(r'[ \t]+', ' ', text)
+
+
+# where a version's own entry starts: an anchor or a heading, never a mention in a news line
+# (php.net's ChangeLog page starts with "PHP 8.2.37, ... 8.5.14, and PHP 8.6.1 Released!",
+# so the first mention of 8.5.14 led into the 8.6.1 entry and its CVE list)
+_START = (r'<section[^>]*\bid=["\']v?{v}["\']', r'\bid=["\']v?{v}["\']',
+          r'<h[1-6][^>]*>\s*(?:Version\s+|Release\s+|v)?{v}\s*</h[1-6]>',
+          r'<h[1-6][^>]*>[^<]{{0,40}}\b{v}\b[^<]{{0,40}}</h[1-6]>')
+# the next entry of a release page: a version section or heading
+_NEXT = re.compile(r'<section[^>]*class=["\'][^"\']*\bversion\b|<h[1-3][^>]*>[^<]{0,40}\d+\.\d+\.\d+', re.I)
+
+
+def version_section(html, version):
+    """The HTML of this version's own entry on a release page that lists several versions,
+    or None when the page has no recognisable entry for it."""
+    v = re.escape(version)
+    start = None
+    for pat in _START:
+        m = re.search(pat.format(v=v), html, re.I)
+        if m:
+            start = m.start()
+            break
+    if start is None:
+        return None
+    pos = start + 1
+    while True:
+        n = _NEXT.search(html, pos)
+        if not n:
+            return html[start:start + 60000]
+        # the entry's own heading (or its section tag) names this version: not the next one
+        if re.search(rf'(?<![\d.]){v}(?![\d])', html[n.start():n.start() + 200]):
+            pos = n.end()
+            continue
+        return html[start:n.start()]
 
 
 def _call(prompt):
