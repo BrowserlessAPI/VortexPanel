@@ -73,7 +73,7 @@ PHPIZE="$DEST$PREFIX/bin/phpize"; PCONF="$DEST$PREFIX/bin/php-config"
 sed -i "s|^prefix=.*|prefix=\"$DEST$PREFIX\"|" "$PCONF" "$PHPIZE"
 EXT_DIR="$(ls -d "$DEST$PREFIX"/lib/php/extensions/*/ | head -1)"
 # pinned PECL releases, each checked against its SHA-256 (newer ones are taken by changing
-# the version and the checksum together): used for PHP 8.1 to 8.5.
+# the version and the checksum together): used for PHP 8.1 to 8.5 (igbinary: 8.1 to 8.4).
 declare -A PECL=([igbinary]=3.2.16 [apcu]=5.1.28 [redis]=6.3.0 [imagick]=3.8.1 [memcached]=3.4.0)
 declare -A PECL_SHA=(
   [igbinary]=8bf25d465abc7973d9e2c9a3039a5f8eea635b23bc1477017ff3999ff95836da
@@ -92,20 +92,23 @@ declare -A PECL_GIT=(
   [redis]="https://github.com/phpredis/phpredis adf5196a9f1e601c4976a41a3657f533da7d69a4 6.4.0-dev"
   [imagick]="https://github.com/Imagick/imagick 55ed2e9fda264395636a2e27e51f31673f5566ab 3.8.2-dev"
   [memcached]="https://github.com/php-memcached-dev/php-memcached 0b52d3657140750fa0eddd20cdbfc6edc8fbdadd 3.4.1-dev")
+# PHP 8.5 already removed ext/standard/php_smart_string.h, which igbinary 3.2.16 includes, so
+# igbinary is built from the commit above from PHP 8.5 on; the other releases build on PHP 8.5.
+declare -A PECL_GIT_FROM=([igbinary]=805 [apcu]=806 [redis]=806 [imagick]=806 [memcached]=806)
 TNUM=$(( ${TRACK%%.*} * 100 + ${TRACK#*.} ))          # 8.6 -> 806
 # extensions without outside libraries: a PHP build without them is not published
 PECL_REQUIRED="igbinary apcu redis"
 PECL_OK=""
 for pe in igbinary apcu redis imagick memcached; do
   LOGF="$SRC/pecl-$pe.log"
-  if [ "$TNUM" -ge 806 ]; then
+  if [ "$TNUM" -ge "${PECL_GIT_FROM[$pe]}" ]; then
     read -r G_URL G_COMMIT G_VER <<< "${PECL_GIT[$pe]}"; SRCNOTE="$G_VER+${G_COMMIT:0:12}"
   else
     SRCNOTE="${PECL[$pe]}"
   fi
   ( set -e
     cd "$SRC"; rm -rf "pecl-$pe"; mkdir "pecl-$pe"; cd "pecl-$pe"
-    if [ "$TNUM" -ge 806 ]; then
+    if [ "$TNUM" -ge "${PECL_GIT_FROM[$pe]}" ]; then
       git init -q src
       git -C src fetch -q --depth 1 "$G_URL" "$G_COMMIT"
       git -C src checkout -q FETCH_HEAD
