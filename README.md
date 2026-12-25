@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://img.shields.io/badge/VortexPanel-v3.11.4-6c7fff?style=for-the-badge&logo=lightning&logoColor=white" alt="VortexPanel v3.11.4">
+<img src="https://img.shields.io/badge/VortexPanel-v3.14.1-6c7fff?style=for-the-badge&logo=lightning&logoColor=white" alt="VortexPanel v3.14.1">
 <img src="https://img.shields.io/badge/Python-3.8+-3776ab?style=for-the-badge&logo=python&logoColor=white">
 <img src="https://img.shields.io/badge/Flask-3.x-000000?style=for-the-badge&logo=flask">
 <img src="https://img.shields.io/badge/Alpine.js-3.15-8bc0d0?style=for-the-badge">
@@ -313,7 +313,9 @@ python3 app.py   # development server on :8888
 - [x] Live App Store version data and distribution-package fallbacks
 - [x] Language packs
 
-**v3.9.3 (current):** the Hosting Module compiles its licence gate to a native library on install, so the licence check cannot be read or edited out; falls back to source where no build tools are present
+**v3.9.3:** the Hosting Module compiles its licence gate to a native library on install, so the licence check cannot be read or edited out; falls back to source where no build tools are present
+
+**v3.14 (current):** install projects from GitHub (PHP, Node.js, Python, Go, Docker Compose, static) with updates and rollback; site managers' file actions and all WordPress tools run as the website's own account, never as root
 
 **v3.9.2:** a revoked, refunded or ended Hosting Module licence shows in the panel at once (check-in when the page opens, hourly in the background)
 

@@ -341,11 +341,15 @@ def is_allowed(role, sites, method, path, args=None, body=None):
         if method == 'GET' and any(path == p or path.startswith(p + '/') for p in _SITE_GLOBAL_GET):
             return True, ''
         m = _DOMAIN_RE.match(path)
+        if method == 'GET' and path.startswith('/api/ssl/acme/job/'):
+            return True, ''       # progress of a certificate; the job number is random
         if m and m.group(1) not in ('php-versions', 'sites', 'install', 'install-wpcli',
                                     'db-engines', 'wp-versions', 'deploy-apps', 'webroot'):
             if m.group(1) not in sites:
                 return False, 'This website is not assigned to your account.'
             sub = (m.group(2) or '').split('/')[0]
+            if method != 'GET' and (m.group(2) or '').startswith('ssl/business'):
+                return False, 'Only an administrator can order certificates: they are paid from the panel\'s accounts.'
             if sub in _SITE_WEBSITE_DENY:
                 return False, 'Only an administrator can change this setting.'
             if path.startswith('/api/websites/') and not m.group(2) and method == 'DELETE':

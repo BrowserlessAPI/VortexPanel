@@ -107,6 +107,8 @@ class DropRemovedBuildModules(unittest.TestCase):
                 f'    include {self.etc}/conf.d/*.conf;\n}}\n')
         self.write('nginx.conf', text)
         self.write('conf.d/site.conf', SITE.replace("root /var/www/example;", f"root {self.etc};"))
+        if os.path.exists(f'{BASE}/current/modules/ngx_http_modsecurity_module.so'):
+            self.skipTest('the Nginx build with this module is installed here')
         t = lambda: subprocess.run(['nginx', '-t', '-c', self.conf, '-p', self.etc], capture_output=True, text=True)
         self.assertNotEqual(t().returncode, 0)
         softs.drop_removed_build_modules(self.etc, base=BASE)

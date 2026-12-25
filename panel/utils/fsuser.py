@@ -105,10 +105,15 @@ def as_root():
     return _use(None)
 
 
-def sub(**kw):
-    """subprocess.run() arguments: as the current account when there is one."""
+def sub(public=False, **kw):
+    """subprocess.run() arguments: as the current account when there is one. public: as root
+    too, new files get the usual permissions (the panel's own are readable by root only)."""
     a = current()
     if a is None:
+        if public and sys.version_info >= (3, 9):
+            kw['umask'] = 0o022
+        elif public:
+            kw['preexec_fn'] = lambda: os.umask(0o022)
         return kw
     kw.setdefault('cwd', '/')
     env = {k: v for k, v in os.environ.items() if k in ('PATH', 'LANG', 'LC_ALL', 'TZ')}
@@ -175,12 +180,52 @@ def _adopt_at(dfd, name, acct, dev, recursive, any_owner):
     return n
 
 
+PANEL_DIR = os.environ.get('VP_INSTALL_DIR', '/opt/vortexpanel')
+_SYSTEM = ('/etc', '/usr', '/bin', '/sbin', '/lib', '/lib64', '/boot', '/dev', '/proc', '/sys', '/run', '/root',
+           '/opt/vortexpanel', '/var/lib', '/var/log', '/var/spool', '/var/cache', '/var/backups', '/var/run', PANEL_DIR)
+_SHARED = ('/www', '/www/wwwroot', '/var', '/var/www', '/home', '/opt', '/srv', '/mnt', '/media', '/tmp')
+
+
+def is_website_folder(path):
+    """May files in this folder be given to a website's account? Never a system folder, the
+    panel, a folder many websites share, or one that contains any of these."""
+    if not path or not path.startswith('/') or '..' in path.split('/'):
+        return False
+    real = os.path.realpath(path)
+    if real == '/' or real in _SHARED:
+        return False
+    return not any(real == d or real.startswith(d + '/') for d in _SYSTEM) \
+        and not any(d.startswith(real + '/') for d in _SYSTEM + _SHARED)
+
+
+def repair_panel():
+    """3.14.0 could give the panel's own folder to the web user when a WordPress request named
+    no folder. Everything that account got goes back to root. Returns how many."""
+    try:
+        uid = os.lstat(PANEL_DIR).st_uid
+    except OSError:
+        return 0
+    if uid == 0:
+        return 0
+    n = 0
+    for base, dirs, files in os.walk(PANEL_DIR):
+        for x in [base] + [os.path.join(base, f) for f in files + dirs]:
+            try:
+                if os.lstat(x).st_uid == uid:
+                    os.lchown(x, 0, 0)
+                    n += 1
+            except OSError:
+                pass
+    os.chmod(PANEL_DIR, 0o700)
+    return n
+
+
 def adopt(path, acct, recursive=False, any_owner=False):
     """Give `path` (a real path, no links) to the website's account when it belongs to root
     (any_owner: to anybody). Hard-linked files, links and other file systems are left alone.
     Returns how many were changed. Call it as root."""
     path = path.rstrip('/')
-    if path.count('/') < 2:
+    if not is_website_folder(path):
         return 0
     try:
         dfd = open_dir(os.path.dirname(path))

@@ -1,7 +1,35 @@
-# VortexPanel 3.14.0
+# VortexPanel 3.14.1
 
-**This is also a security release. Update now if any account on your panel has the Site manager
-role.** Panels that only have administrator accounts are not exposed to the first two points.
+**This is a security release. Update every panel now, 3.14.0 included.** It contains everything
+from 3.14.0, listed further down.
+
+## Security
+
+- **Panel files (3.14.0 only):** a WordPress request without a website folder could give the
+  panel's own files to the web server's user, and a site manager could cause it on purpose. The
+  panel now changes ownership only inside website folders. The first start of 3.14.1 checks this
+  and gives the files back to root. To check yourself: `stat -c %U /opt/vortexpanel` must print
+  `root`. If it did not before this update, also change the panel passwords and API keys.
+- **Certificates:** a site manager can no longer order certificates that are paid from the panel's
+  provider accounts, or replace the DNS and ZeroSSL accounts saved for the whole server. The check
+  file of a certificate is not written when `.well-known` in the website is a link.
+- **Staging:** pushing a staging website to live runs as the website's account.
+
+## Fixed
+
+- **PHP and databases:** with a VortexPanel PHP version, websites with the database host
+  `localhost` failed with "No such file or directory", and WordPress could not be installed. The
+  panel now sets the right address for every VortexPanel PHP version, existing ones included. A
+  value of your own in php.ini is kept.
+- **New files and folders** made by an administrator in a website could not be read by the web
+  server. They now belong to the website and have the usual permissions, also after extracting an
+  archive. Files with passwords (`.env`, `wp-config.php`, `.ssh`) stay private.
+- **WordPress login button:** websites outside the usual web folder are found.
+- **WordPress backups:** the list no longer shows backups of another domain with the same beginning.
+- **Update notes** are shown in the panel also when a version has no release page on GitHub.
+- Site managers can see the progress of a certificate they requested.
+
+# Included from 3.14.0
 
 ## Security
 
@@ -82,9 +110,7 @@ Python, Go and Docker projects are connected as a reverse proxy without the Webs
 
 ## Files
 
-- New: `panel/github_detect.py`, `panel/routes/github_install.py`, `panel/utils/fsuser.py`,
-  `tests/test_release_3140.py`, `tests/test_security_3140.py`
-- Changed: `app.py`, `SECURITY.md`, `panel/softs.py`, `panel/users.py`, `panel/routes/` (`backups.py`,
-  `files.py`, `nodejs_projects.py`, `os_utils.py`, `websites_clone.py`, `websites_core.py`,
-  `websites_deploy.py`, `websites_proxy.py`, `wp_toolkit.py`), `web/templates/index.html`,
-  `web/static/js/app.js`
+- 3.14.1, new: `panel/phpsock.py`, `tests/test_release_3141.py`
+- 3.14.1, changed: `README.md`, `app.py`, `panel/softs.py`, `panel/updater.py`, `panel/users.py`,
+  `panel/utils/fsuser.py`, `panel/routes/` (`acme.py`, `files.py`, `wp_toolkit.py`),
+  `tests/test_nginx_uninstall_conf.py`

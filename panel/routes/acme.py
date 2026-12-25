@@ -543,7 +543,8 @@ def issue_dns(domain):
     creds, err = _clean_creds(pid, d.get('creds') or {})
     if err:
         return jsonify({'ok': False, 'error': err}), 400
-    if pid != 'vortexpanel' and d.get('save', True):
+    from panel.utils.authctx import is_admin
+    if pid != 'vortexpanel' and d.get('save', True) and is_admin():     # the saved ones serve every website
         data = _load_providers(); data[pid] = creds; _save_providers(data)
     email = (d.get('email') or '').strip()
     if email and not _EMAIL.fullmatch(email):
@@ -580,7 +581,9 @@ def _ca_choice(d, email):
             return '', None, 'The EAB keys contain characters that are not allowed'
     if not (kid and hmac) and not mail:
         return '', None, 'ZeroSSL needs the e-mail address of your ZeroSSL account, or its EAB keys'
-    A.save('zerossl', {**acct, 'email': mail, 'eab_kid': kid, 'eab_hmac': hmac})
+    from panel.utils.authctx import is_admin
+    if is_admin():
+        A.save('zerossl', {**acct, 'email': mail, 'eab_kid': kid, 'eab_hmac': hmac})
     return server, (kid, hmac) if kid and hmac else ('', ''), ''
 
 
@@ -635,6 +638,9 @@ def http_preflight(domain):
     token = uuid.uuid4().hex
     for root in roots:
         wk = f'{root}/.well-known/acme-challenge'
+        if os.path.realpath(wk) != os.path.realpath(root) + '/.well-known/acme-challenge':
+            return '', names, (f'{root}/.well-known is a link to another folder. Remove the link, or use the '
+                               'DNS record method.')
         made = [p for p in (f'{root}/.well-known', wk) if not os.path.isdir(p)]
         try:
             os.makedirs(wk, exist_ok=True)

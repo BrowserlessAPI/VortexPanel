@@ -1025,6 +1025,12 @@ def install_zip(path, log=None, action='install', init=None, migrate=False):
             php2shell.protect_if_enabled(lambda m: _say(log, m))
         except Exception as e:  # noqa: BLE001
             _say(log, f'PHP2Shell protection not applied: {e}')
+    if man['app'] in ('php', 'mysql', 'mariadb') and _IN_PANEL:
+        try:
+            from panel import phpsock
+            phpsock.apply(lambda m: _say(log, m))
+        except Exception as e:  # noqa: BLE001
+            _say(log, f'The address of the database server was not set in PHP: {e}')
     return man
 
 

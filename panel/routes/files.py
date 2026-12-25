@@ -84,13 +84,36 @@ def _in_site(tree=False):
     return deco
 
 
+def _make_dirs(path):
+    """os.makedirs, with every new folder readable for the web server (see _public)."""
+    new, p = [], path
+    while p != '/' and not os.path.lexists(p):
+        new.append(p)
+        p = os.path.dirname(p)
+    os.makedirs(path, exist_ok=True)
+    for d in reversed(new):
+        _public(d, False)
+
+
 def _public(path, was_there):
-    """A site manager's new file or folder is readable for the web server, like any upload."""
-    if fsuser.current() and not was_there:
-        try:
-            os.chmod(path, 0o755 if os.path.isdir(path) else 0o644, follow_symlinks=True)
-        except OSError:
-            pass
+    """A new file or folder in a website is readable for the web server and belongs to the
+    website's account, whoever made it. (The panel itself creates files only root can read.)"""
+    if was_there:
+        return
+    try:
+        if not fsuser.current():
+            real = os.path.realpath(path)
+            if not any(real.startswith(w + '/') for w in ('/www/wwwroot', '/var/www', '/home')) \
+                    or not fsuser.is_website_folder(real):
+                return
+            uid = os.stat(os.path.dirname(real)).st_uid
+            if uid:
+                fsuser.adopt(real, fsuser.account(uid))
+        # files with passwords stay readable by the account alone
+        if not re.search(r'/\.(ssh|gnupg)(/|$)|/\.env[^/]*$|/wp-config\.php$', path):
+            os.chmod(path, 0o755 if os.path.isdir(path) else 0o644)
+    except OSError:
+        pass
 
 
 # The file manager is deliberately server-wide (root), but a single misclick
@@ -182,7 +205,7 @@ def write_file():
     if not isinstance(content, str): return jsonify({'ok':False,'error':'Invalid content'}),400
     if os.path.isdir(path): return jsonify({'ok':False,'error':'Path is a directory'}),400
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _make_dirs(os.path.dirname(path))
         _history_save(path)
         there = os.path.exists(path)
         with open(path,'w', encoding='utf-8', newline='') as f: f.write(content)
@@ -221,9 +244,7 @@ def make_dir():
     if not req(): return jsonify({'ok':False}),401
     path = safe_path((request.get_json() or {}).get('path',''))
     try:
-        there = os.path.exists(path)
-        os.makedirs(path, exist_ok=True)
-        _public(path, there)
+        _make_dirs(path)
     except Exception as e: return _err(e)
     return jsonify({'ok':True})
 
@@ -358,7 +379,7 @@ def _zip_extract_py(src, dst):
 
 def _run(cmd, timeout=3600):
     try:
-        r = subprocess.run(cmd, **fsuser.sub(capture_output=True, text=True, timeout=timeout))
+        r = subprocess.run(cmd, **fsuser.sub(public=True, capture_output=True, text=True, timeout=timeout))
         return r.returncode, (r.stderr or r.stdout or '')
     except FileNotFoundError:
         return 127, f'{cmd[0]} is not installed'
@@ -374,7 +395,7 @@ def extract_file():
     dst = safe_path(d.get('dest') or os.path.dirname(src))
     if not os.path.isfile(src): return jsonify({'ok':False,'error':'Archive not found'}),404
     try:
-        os.makedirs(dst, exist_ok=True)
+        _make_dirs(dst)
         low = src.lower()
         if low.endswith('.zip'):
             rc, out = _run(['unzip', '-o', src, '-d', dst])
@@ -823,7 +844,7 @@ def recycle_restore():
         try:
             acct = _site_account(root_of(os.path.dirname(dest), site_roots(site.get('sites') or [])))
             with fsuser.run_as(acct):
-                os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
+                _make_dirs(os.path.dirname(dest))
             fsuser.rename(os.path.join(os.path.realpath(e['bin']), e['id'], 'item'), dest)
             fsuser.adopt(dest, acct, recursive=True)
         except (OSError, KeyError) as x:

@@ -290,6 +290,20 @@ def create_app():
                     repair_roundcube(lambda m: print(m))
                 except Exception as e:  # noqa: BLE001
                     print('[VortexPanel] Roundcube repair failed:', e)
+                # 3.14.0: a request without a site folder could give the panel's files away
+                try:
+                    from panel.utils import fsuser as _fsu
+                    _n = _fsu.repair_panel()
+                    if _n:
+                        print(f'[VortexPanel] {_n} files of the panel belong to root again')
+                except Exception as e:  # noqa: BLE001
+                    print('[VortexPanel] ownership check failed:', e)
+                # PHP built by VortexPanel: where the local database server is
+                try:
+                    from panel import phpsock as _psk
+                    _psk.apply(lambda m: print('[VortexPanel]', m))
+                except Exception as e:  # noqa: BLE001
+                    print('[VortexPanel] database address for PHP not set:', e)
                 # PHP2Shell: keep upload progress off in every PHP and pool (idempotent:
                 # changes and reloads only what is missing, e.g. a pool added since)
                 try:

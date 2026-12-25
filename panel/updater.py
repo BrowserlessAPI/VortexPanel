@@ -134,8 +134,19 @@ def release_notes(tag):
             return {'name': d.get('name') or tag, 'body': d.get('body') or '',
                     'published': d.get('published_at') or '', 'url': d.get('html_url') or ''}
     except Exception:
-        return {'name': tag, 'body': '', 'published': '',
-                'url': f'https://github.com/{GITHUB_REPO}/releases/tag/{tag}'}
+        pass
+    # no release page: the notes that are part of the version itself
+    body = ''
+    try:
+        import urllib.request
+        req = urllib.request.Request(f'https://raw.githubusercontent.com/{GITHUB_REPO}/{tag}/RELEASE_NOTES_{tag}.md',
+                                     headers={'User-Agent': 'VortexPanel'})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            body = r.read(200000).decode('utf-8', 'replace')
+    except Exception:
+        pass
+    return {'name': tag, 'body': body, 'published': '',
+            'url': f'https://github.com/{GITHUB_REPO}/releases/tag/{tag}'}
 
 
 def check():

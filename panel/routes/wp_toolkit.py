@@ -207,6 +207,8 @@ def _site_acct(path):
     when the folder still belongs to root. WP-CLI runs the site's own PHP code (plugins,
     themes, wp-config.php), so it must never run as root."""
     import pwd, time
+    if not fsuser.is_website_folder(path):
+        raise PermissionError(f'{path or "(empty)"} is not the folder of a website')
     path = os.path.realpath(path)
     try:
         uid = os.stat(path).st_uid
@@ -294,6 +296,11 @@ def _wp_tmpdir(path, prefix):
     d = tempfile.mkdtemp(prefix=prefix)
     os.chown(d, a.uid, a.gid)
     return d
+
+
+@wp_bp.errorhandler(PermissionError)
+def _not_a_site(e):
+    return jsonify({'ok': False, 'error': str(e)}), 400
 
 
 _ZIP_RE = re.compile(r'^https://[A-Za-z0-9.-]+(:\d+)?/[A-Za-z0-9._~%/+-]{1,300}\.zip$')
@@ -1534,6 +1541,12 @@ def install_wp():
             if db_rc != 0:
                 return fail(f'DB user creation failed: {db_err}')
 
+            try:        # a database server started after the panel: tell PHP where it is
+                from panel import phpsock
+                phpsock.apply(step)
+            except Exception as e:  # noqa: BLE001
+                step(f'Database address for PHP: {e}')
+
             step('Downloading WordPress...')
             ver_flag = f'--version={wp_ver}' if wp_ver and wp_ver != 'latest' else ''
             locale_q = Q(locale)
@@ -1660,13 +1673,10 @@ def site_info(domain):
 def one_click_login(domain):
     """Generate a one-click login URL using wp-cli."""
     if not req(): return jsonify({'ok': False}), 401
-    path = request.args.get('path', '')
-    if not path:
-        for root in WEBROOTS:
-            candidate = os.path.join(root, domain)
-            if os.path.exists(os.path.join(candidate, 'wp-config.php')):
-                path = candidate
-                break
+    path = request.args.get('path') or _default_wp_path(domain)
+    perr = _wp_path_error(path)
+    if perr or not os.path.isfile(os.path.join(path, 'wp-config.php')):
+        return jsonify({'ok': False, 'error': perr or f'WordPress was not found in {path}'}), 404
     if not _wp_installed():
         return jsonify({'ok': False, 'error': 'wp-cli not installed'}), 400
 
@@ -2094,7 +2104,7 @@ def list_backups(domain):
     if not req(): return jsonify({'ok': False}), 401
     backups = []
     for f in os.listdir(WP_BACKUP_DIR):
-        if not f.startswith(domain): continue
+        if not f.startswith(domain + '_'): continue
         fp = os.path.join(WP_BACKUP_DIR, f)
         if not os.path.isfile(fp): continue
         stat = os.stat(fp)
@@ -2354,11 +2364,16 @@ def push_staging(domain):
     if brc != 0:
         return jsonify({'ok': False, 'error': f'Backup of the live site failed, nothing was pushed: {berr[-300:]}'}), 500
 
+    # copied by the websites' own account when both belong to the same one
+    same = _site_acct(staging_path) if _site_acct(staging_path).uid == _site_acct(live_path).uid else None
+    if not same and not is_admin():
+        return jsonify({'ok': False, 'error': 'Only an administrator can push between different accounts'}), 403
+
     # keep the live wp-config.php (it holds the LIVE database credentials):
     # rsync --delete copied the staging one over it, so the live site then
     # ran on the staging database
     _, err, rc = sh3(
-        f'rsync -a --delete --exclude=wp-content/uploads/ --exclude=/wp-config.php {Q(staging_path + "/")} {Q(live_path + "/")} 2>&1', t=1800
+        f'{_as_site(live_path) + " " if same else ""}rsync -a --delete --exclude=wp-content/uploads/ --exclude=/wp-config.php {Q(staging_path + "/")} {Q(live_path + "/")} 2>&1', t=1800
     )
     if rc != 0:
         return jsonify({'ok': False, 'error': f'Rsync failed: {err}'}), 500
